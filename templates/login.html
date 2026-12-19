@@ -1,0 +1,40 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Log in | GrabNova</title>
+  <link rel="icon" type="image/svg+xml" href="/static/img/grabnova-logo.svg?v=4">
+  <link rel="stylesheet" href="/static/css/style.css">
+</head>
+<body class="auth-body">
+  <main class="auth-wrap">
+    <section class="auth-card">
+      <a href="/" class="auth-logo">
+        <img src="/static/img/grabnova-logo.svg?v=4" alt="GrabNova">
+        <div class="logo-text">Grab<span>Nova</span></div>
+      </a>
+      <form id="login_form" class="auth-form" autocomplete="on">
+        <input id="login_identifier" class="auth-input" type="email" placeholder="Email address" autocomplete="email" required>
+        <div id="login_code_wrap" style="display:none">
+          <input id="login_code" class="auth-input code-input" type="text" inputmode="numeric" autocomplete="one-time-code" placeholder="Enter OTP" maxlength="12">
+        </div>
+        <button id="login_btn" class="auth-btn" type="submit">Send sign-in code</button>
+        <div id="login_error" class="auth-error"></div>
+        <div id="login_info" class="auth-info"></div>
+      </form>
+      <div class="auth-divider"><span>OR</span></div>
+      <p class="auth-alt">Don't have an account? <a href="/signup">Sign up</a></p>
+    </section>
+    <section class="auth-card auth-card-small google-cta-card">
+      <p class="google-cta-kicker">QUICK & SECURE</p>
+      <a class="google-continue-button" href="/auth/google" aria-label="Continue with Google">
+        <svg viewBox="0 0 48 48" aria-hidden="true"><path fill="#EA4335" d="M24 9.5c3.54 0 6.71 1.22 9.21 3.6l6.85-6.85C35.9 2.38 30.47 0 24 0 14.62 0 6.51 5.38 2.56 13.22l7.98 6.19C12.43 13.72 17.74 9.5 24 9.5z"/><path fill="#4285F4" d="M46.98 24.55c0-1.57-.15-3.09-.38-4.55H24v9.02h12.91c-.58 2.96-2.24 5.48-4.71 7.18l7.58 5.88c4.43-4.09 7.2-10.12 7.2-17.53z"/><path fill="#FBBC05" d="M10.54 28.59A14.4 14.4 0 0 1 9.75 24c0-1.59.27-3.13.76-4.59l-7.98-6.19A23.9 23.9 0 0 0 0 24c0 3.87.93 7.52 2.56 10.78l7.98-6.19z"/><path fill="#34A853" d="M24 48c6.48 0 11.93-2.13 15.9-5.92l-7.58-5.88c-2.1 1.4-4.78 2.23-8.32 2.23-6.26 0-11.57-4.22-13.46-9.91l-7.98 6.19C6.51 42.62 14.62 48 24 48z"/></svg>
+        <span>Continue with Google</span>
+      </a>
+      <p class="google-cta-note">One secure sign-in for your GrabNova account</p>
+    </section>
+  </main>
+  <script src="/static/js/auth.js"></script>
+</body>
+</html>

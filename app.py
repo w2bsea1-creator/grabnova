@@ -1,0 +1,1152 @@
+import os
+import re
+import json
+import shutil
+import tempfile
+import asyncio
+import subprocess
+import urllib.request
+import urllib.error
+from typing import Optional
+from urllib.parse import quote
+from pathlib import Path
+
+# Ensure local tool binaries are discoverable (aria2c, ffmpeg, ffprobe).
+_BASE_DIR_BOOT = Path(__file__).resolve().parent
+_extra_bins = [
+    str(_BASE_DIR_BOOT / "bin"),
+    str(Path.home() / ".local" / "bin"),
+    "/usr/local/bin",
+    "/usr/bin",
+    "/bin",
+]
+_os_path = os.environ.get("PATH", "")
+for _p in _extra_bins:
+    if _p and _p not in _os_path.split(":"):
+        _os_path = _p + ":" + _os_path
+os.environ["PATH"] = _os_path
+os.environ.setdefault("DENO_DIR", "/tmp/deno_cache")
+
+import yt_dlp
+from fastapi import FastAPI, Query, HTTPException, Form, Request, BackgroundTasks
+from fastapi.responses import HTMLResponse, StreamingResponse, JSONResponse, FileResponse, RedirectResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel
+
+
+BASE_DIR = Path(__file__).resolve().parent
+STATIC_DIR = BASE_DIR / "static"
+TEMPLATES_DIR = BASE_DIR / "templates"
+
+app = FastAPI(title="GrabNova - Online Video Downloader", version="3.0.0")
+
+# Serve static assets (css/js/img)
+if STATIC_DIR.exists():
+    app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
+
+
+# ============================================================
+#  SUPABASE AUTH CONFIG
+# ============================================================
+SUPABASE_URL = os.environ.get("SUPABASE_URL", "https://ndbatzewcxudyjiletzo.supabase.co")
+SUPABASE_ANON_KEY = os.environ.get(
+    "SUPABASE_ANON_KEY",
+    "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6Im5kYmF0emV3Y3h1ZHlqaWxldHpvIiwicm9sZSI6ImFub24iLCJpYXQiOjE3OTczNTA1MTAsImV4cCI6MjExMjkyNjUxMH0.x1qg2wBecEXcNPjm5KBEP7HcZxUrShwrIk8YNP2CfZw",
+)
+SUPABASE_SERVICE_KEY = os.environ.get("SUPABASE_SERVICE_KEY", "")
+
+GN_AT = "gn_at"
+GN_RT = "gn_rt"
+
+
+def sb_request(method: str, path: str, payload=None, token: Optional[str] = None, service: bool = False):
+    """Call a Supabase REST/auth endpoint with stdlib urllib. Returns (status, json)."""
+    url = SUPABASE_URL + path
+    key = SUPABASE_SERVICE_KEY if service else SUPABASE_ANON_KEY
+    data = json.dumps(payload).encode("utf-8") if payload is not None else None
+    req = urllib.request.Request(url, data=data, method=method)
+    req.add_header("apikey", key)
+    req.add_header("Content-Type", "application/json")
+    req.add_header("Authorization", "Bearer " + (token or key))
+    try:
+        with urllib.request.urlopen(req, timeout=25) as resp:
+            body = resp.read().decode("utf-8", "replace")
+            try:
+                parsed = json.loads(body) if body.strip() else {}
+            except Exception:
+                parsed = {"raw": body[:500]}
+            return resp.status, parsed
+    except urllib.error.HTTPError as e:
+        body = e.read().decode("utf-8", "replace")
+        try:
+            parsed = json.loads(body) if body.strip() else {}
+        except Exception:
+            parsed = {"message": body[:500]}
+        return e.code, parsed
+    except Exception as e:
+        return 502, {"message": str(e)[:300]}
+
+
+def _set_auth_cookies(response, session: dict):
+    at = session.get("access_token")
+    rt = session.get("refresh_token")
+    if at:
+        response.set_cookie(GN_AT, at, max_age=7 * 24 * 3600, httponly=True, samesite="lax", secure=True, path="/")
+    if rt:
+        response.set_cookie(GN_RT, rt, max_age=30 * 24 * 3600, httponly=True, samesite="lax", secure=True, path="/")
+    return response
+
+
+def _clear_auth_cookies(response):
+    response.delete_cookie(GN_AT, path="/")
+    response.delete_cookie(GN_RT, path="/")
+    return response
+
+
+def _validate_session(at: Optional[str], rt: Optional[str]):
+    """Validate access token; auto-refresh with the refresh token if needed.
+    Returns (user_dict_or_None, new_access_token_or_None, new_refresh_token_or_None)."""
+    if at:
+        status, data = sb_request("GET", "/auth/v1/user", token=at)
+        if status == 200 and data.get("id"):
+            return data, None, None
+    if rt:
+        status, data = sb_request("POST", "/auth/v1/token?grant_type=refresh_token", {"refresh_token": rt})
+        if status == 200 and data.get("access_token"):
+            user = data.get("user") or {}
+            if not user.get("id"):
+                st2, user = sb_request("GET", "/auth/v1/user", token=data["access_token"])
+                if st2 != 200:
+                    return None, None, None
+            return user, data.get("access_token"), data.get("refresh_token")
+    return None, None, None
+
+
+async def _get_session_user(request: Request):
+    """Return (user, new_tokens) where new_tokens is a dict when tokens were refreshed."""
+    at = request.cookies.get(GN_AT)
+    rt = request.cookies.get(GN_RT)
+    if not at and not rt:
+        return None, None
+    loop = asyncio.get_event_loop()
+    user, new_at, new_rt = await loop.run_in_executor(None, _validate_session, at, rt)
+    tokens = None
+    if new_at:
+        tokens = {"access_token": new_at, "refresh_token": new_rt}
+    return user, tokens
+
+
+def _auth_json_error():
+    return JSONResponse({"error": "auth_required", "message": "Please log in to continue."}, status_code=401)
+
+
+async def _require_user(request: Request):
+    user, tokens = await _get_session_user(request)
+    return user, tokens
+
+
+def _profile_get(uid: str):
+    status, data = sb_request(
+        "GET",
+        f"/rest/v1/profiles?id=eq.{quote(uid)}&select=username,bio,avatar_color,password_set,created_at",
+        service=True,
+    )
+    if status == 200 and isinstance(data, list) and data:
+        return data[0]
+    return None
+
+
+def _username_available(username: str) -> bool:
+    status, data = sb_request(
+        "GET", f"/rest/v1/profiles?username=eq.{quote(username)}&select=id", service=True
+    )
+    if status == 200:
+        return not (isinstance(data, list) and data)
+    return True
+
+
+def _find_email_by_username(username: str) -> Optional[str]:
+    status, data = sb_request(
+        "GET", f"/rest/v1/profiles?username=ilike.{quote(username)}&select=id", service=True
+    )
+    if status != 200 or not isinstance(data, list) or not data:
+        return None
+    uid = data[0]["id"]
+    st2, usr = sb_request("GET", f"/auth/v1/admin/users/{uid}", service=True)
+    if st2 == 200:
+        return usr.get("email")
+    return None
+
+
+def _apply_username(uid: str, username: Optional[str], current_username: Optional[str]) -> Optional[str]:
+    """Set the profile username after verification. Only replaces auto-generated fallback names."""
+    if not username:
+        return current_username
+    username = username.strip().lower()
+    if not USERNAME_RE.match(username):
+        return current_username
+    cur = (current_username or "").strip().lower()
+    if cur == username:
+        return current_username
+    # Only overwrite auto-generated names (user_xxxxxxxxxx) to avoid stealing a chosen name.
+    if cur and not re.match(r"^user_[a-z0-9]{6,14}$", cur):
+        return current_username
+    if not _username_available(username):
+        return current_username
+    sb_request("PATCH", f"/rest/v1/profiles?id=eq.{quote(str(uid))}", {"username": username}, service=True)
+    sb_request("PUT", f"/auth/v1/admin/users/{uid}", {"user_metadata": {"username": username}}, service=True)
+    return username
+
+
+# ============================================================
+#  PYDANTIC MODELS
+# ============================================================
+class ExtractReq(BaseModel):
+    url: str
+
+
+class SignupReq(BaseModel):
+    email: str
+    username: str
+
+
+class VerifyReq(BaseModel):
+    email: str
+    code: str
+    username: Optional[str] = None
+
+
+class LoginReq(BaseModel):
+    identifier: str
+    password: str
+
+
+class PasswordReq(BaseModel):
+    password: str
+    username: Optional[str] = None
+
+
+class ProfileReq(BaseModel):
+    bio: Optional[str] = ""
+    avatar_color: Optional[str] = None
+    nickname: Optional[str] = None
+    username: Optional[str] = None
+    avatar_url: Optional[str] = None
+
+
+class SessionReq(BaseModel):
+    access_token: str
+    refresh_token: Optional[str] = None
+    username: Optional[str] = None
+
+
+class EmailReq(BaseModel):
+    email: str
+
+
+class UsernameReq(BaseModel):
+    username: str
+
+
+# ============================================================
+#  AUTH ENDPOINTS
+# ============================================================
+USERNAME_RE = re.compile(r"^[a-z0-9._]{3,24}$")
+EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+
+
+@app.post("/api/auth/check-username")
+async def auth_check_username(payload: UsernameReq):
+    username = (payload.username or "").strip().lower()
+    if not USERNAME_RE.match(username):
+        return JSONResponse({"available": False, "valid": False, "message": "3-24 letters, numbers, dot or underscore."})
+    ok = await asyncio.get_event_loop().run_in_executor(None, _username_available, username)
+    return JSONResponse({"available": ok, "valid": True})
+
+
+@app.post("/api/auth/signup")
+async def auth_signup(payload: SignupReq):
+    email = (payload.email or "").strip().lower()
+    username = (payload.username or "").strip().lower()
+    if not EMAIL_RE.match(email):
+        return JSONResponse({"ok": False, "message": "Please enter a valid email address."}, status_code=400)
+    if not USERNAME_RE.match(username):
+        return JSONResponse({"ok": False, "message": "Username must be 3-24 letters, numbers, dot or underscore."}, status_code=400)
+    available = await asyncio.get_event_loop().run_in_executor(None, _username_available, username)
+    if not available:
+        return JSONResponse({"ok": False, "message": "This username is already taken. Try another."}, status_code=400)
+
+    status, data = await asyncio.get_event_loop().run_in_executor(
+        None,
+        lambda: sb_request("POST", "/auth/v1/otp", {"email": email, "create_user": True, "data": {"username": username}}),
+    )
+    # Always report success to avoid account enumeration.
+    return JSONResponse({"ok": True, "message": "Verification code sent to your email."})
+
+
+@app.post("/api/auth/resend")
+async def auth_resend(payload: EmailReq):
+    email = (payload.email or "").strip().lower()
+    if not EMAIL_RE.match(email):
+        return JSONResponse({"ok": False, "message": "Invalid email."}, status_code=400)
+    await asyncio.get_event_loop().run_in_executor(
+        None, lambda: sb_request("POST", "/auth/v1/otp", {"email": email, "create_user": True})
+    )
+    return JSONResponse({"ok": True, "message": "A new code has been sent."})
+
+
+@app.post("/api/auth/verify")
+async def auth_verify(payload: VerifyReq):
+    email = (payload.email or "").strip().lower()
+    code = (payload.code or "").strip()
+    if not email or not code:
+        return JSONResponse({"ok": False, "message": "Email and code are required."}, status_code=400)
+    def _do_verify(vtype):
+        return sb_request("POST", "/auth/v1/verify", {"type": vtype, "email": email, "token": code})
+
+    status, data = await asyncio.get_event_loop().run_in_executor(None, lambda: _do_verify("email"))
+    if status != 200 or not data.get("access_token"):
+        # Codes sent to already-verified users come from the magic-link flow.
+        status2, data2 = await asyncio.get_event_loop().run_in_executor(None, lambda: _do_verify("magiclink"))
+        if status2 == 200 and data2.get("access_token"):
+            status, data = status2, data2
+    if status != 200 or not data.get("access_token"):
+        msg = data.get("msg") or data.get("message") or data.get("error_description") or "Invalid or expired code."
+        return JSONResponse({"ok": False, "message": str(msg)[:200]}, status_code=400)
+    user = data.get("user") or {}
+    # Make sure profile row exists (trigger normally handles this).
+    uid = user.get("id")
+    meta_username = ((user.get("user_metadata") or {}).get("username") or "").strip().lower()
+    if uid:
+        def _ensure_profile():
+            prof = _profile_get(uid)
+            if prof is None:
+                uname = meta_username or ("user_" + re.sub(r"[^a-z0-9]", "", (uid or ""))[:10])
+                sb_request(
+                    "POST",
+                    "/rest/v1/profiles",
+                    {"id": uid, "username": uname},
+                    service=True,
+                )
+                prof = _profile_get(uid)
+            final_u = _apply_username(uid, payload.username, (prof or {}).get("username"))
+            if final_u != (prof or {}).get("username"):
+                prof = _profile_get(uid)
+            return prof
+        prof = await asyncio.get_event_loop().run_in_executor(None, _ensure_profile)
+    else:
+        prof = None
+    needs_password = not ((user.get("user_metadata") or {}).get("password_set"))
+    resp = JSONResponse({"ok": True, "needs_password": bool(needs_password), "username": (prof or {}).get("username") or meta_username})
+    return _set_auth_cookies(resp, data)
+
+
+@app.post("/api/auth/login-code")
+async def auth_login_code(payload: EmailReq):
+    email = (payload.email or "").strip().lower()
+    if not EMAIL_RE.match(email):
+        return JSONResponse({"ok": False, "message": "Enter a valid email address."}, status_code=400)
+    status, data = await asyncio.get_event_loop().run_in_executor(
+        None, lambda: sb_request("POST", "/auth/v1/otp", {"email": email, "create_user": False})
+    )
+    if status not in (200, 201):
+        message = data.get("msg") or data.get("message") or "Could not send sign-in code. Check the email and try again."
+        return JSONResponse({"ok": False, "message": str(message)[:180]}, status_code=400)
+    return JSONResponse({"ok": True, "message": "Sign-in code sent."})
+
+
+@app.post("/api/auth/login-verify")
+async def auth_login_verify(payload: VerifyReq):
+    email = (payload.email or "").strip().lower()
+    code = (payload.code or "").strip()
+    if not EMAIL_RE.match(email) or not code:
+        return JSONResponse({"ok": False, "message": "Enter your email and verification code."}, status_code=400)
+    status, data = await asyncio.get_event_loop().run_in_executor(
+        None, lambda: sb_request("POST", "/auth/v1/verify", {"type": "email", "email": email, "token": code})
+    )
+    if status != 200 or not data.get("access_token"):
+        status, data = await asyncio.get_event_loop().run_in_executor(
+            None, lambda: sb_request("POST", "/auth/v1/verify", {"type": "magiclink", "email": email, "token": code})
+        )
+    if status != 200 or not data.get("access_token"):
+        msg = data.get("msg") or data.get("message") or "Invalid or expired code."
+        return JSONResponse({"ok": False, "message": str(msg)[:180]}, status_code=400)
+    user = data.get("user") or {}
+    uid = user.get("id")
+    prof = await asyncio.get_event_loop().run_in_executor(None, _profile_get, uid) if uid else None
+    resp = JSONResponse({"ok": True, "username": (prof or {}).get("username") or ((user.get("user_metadata") or {}).get("username"))})
+    return _set_auth_cookies(resp, data)
+
+
+@app.post("/api/auth/login")
+async def auth_login(payload: LoginReq):
+    identifier = (payload.identifier or "").strip()
+    password = payload.password or ""
+    if not identifier or not password:
+        return JSONResponse({"ok": False, "message": "Please fill in all fields."}, status_code=400)
+    email = identifier.lower()
+    if "@" not in identifier:
+        email = await asyncio.get_event_loop().run_in_executor(None, _find_email_by_username, identifier.lower())
+        if not email:
+            return JSONResponse({"ok": False, "message": "Incorrect username or password."}, status_code=400)
+    status, data = await asyncio.get_event_loop().run_in_executor(
+        None,
+        lambda: sb_request("POST", "/auth/v1/token?grant_type=password", {"email": email, "password": password}),
+    )
+    if status != 200 or not data.get("access_token"):
+        msg = data.get("message") or data.get("error_description") or data.get("msg") or ""
+        if "Invalid login credentials" in str(msg) or "invalid" in str(msg).lower():
+            msg = "Incorrect username or password."
+        elif "not confirmed" in str(msg).lower() or "confirm" in str(msg).lower():
+            msg = "Please verify your email first."
+        return JSONResponse({"ok": False, "message": str(msg)[:200]}, status_code=400)
+    user = data.get("user") or {}
+    uid = user.get("id")
+    prof = await asyncio.get_event_loop().run_in_executor(None, _profile_get, uid) if uid else None
+    resp = JSONResponse({"ok": True, "username": (prof or {}).get("username")})
+    return _set_auth_cookies(resp, data)
+
+
+@app.post("/api/auth/logout")
+async def auth_logout(request: Request, background_tasks: BackgroundTasks):
+    at = request.cookies.get(GN_AT)
+    if at:
+        # Return immediately while revoking the Supabase token in the background.
+        background_tasks.add_task(sb_request, "POST", "/auth/v1/logout", None, at)
+    resp = JSONResponse({"ok": True})
+    return _clear_auth_cookies(resp)
+
+
+@app.get("/api/auth/me")
+async def auth_me(request: Request):
+    user, tokens = await _get_session_user(request)
+    if not user:
+        return _auth_json_error()
+    uid = user.get("id")
+    prof = await asyncio.get_event_loop().run_in_executor(None, _profile_get, uid) if uid else None
+    resp = JSONResponse({
+        "ok": True,
+        "user": {
+            "id": uid,
+            "email": user.get("email"),
+            "username": (prof or {}).get("username") or ((user.get("user_metadata") or {}).get("username")),
+            "nickname": ((user.get("user_metadata") or {}).get("nickname") or ""),
+            "avatar_url": ((user.get("user_metadata") or {}).get("avatar_url") or ""),
+            "bio": (prof or {}).get("bio") or "",
+            "avatar_color": (prof or {}).get("avatar_color") or "#00a859",
+            "password_set": bool((prof or {}).get("password_set") or (user.get("user_metadata") or {}).get("password_set")),
+            "created_at": (prof or {}).get("created_at"),
+        },
+    })
+    if tokens:
+        _set_auth_cookies(resp, tokens)
+    return resp
+
+
+@app.post("/api/auth/set-password")
+async def auth_set_password(request: Request, payload: PasswordReq):
+    user, tokens = await _get_session_user(request)
+    if not user:
+        return _auth_json_error()
+    password = payload.password or ""
+    if len(password) < 8:
+        return JSONResponse({"ok": False, "message": "Password must be at least 8 characters."}, status_code=400)
+    # Allow setting the username here when it is still the auto-generated fallback.
+    if payload.username:
+        cur_prof = await asyncio.get_event_loop().run_in_executor(None, _profile_get, str(user.get("id")))
+        await asyncio.get_event_loop().run_in_executor(
+            None, lambda: _apply_username(str(user.get("id")), payload.username, (cur_prof or {}).get("username"))
+        )
+    at = (tokens or {}).get("access_token") or request.cookies.get(GN_AT)
+    status, data = await asyncio.get_event_loop().run_in_executor(
+        None,
+        lambda: sb_request("PUT", "/auth/v1/user", {"password": password, "data": {"password_set": True}}, token=at),
+    )
+    if status != 200:
+        msg = data.get("message") or data.get("msg") or "Could not set password."
+        return JSONResponse({"ok": False, "message": str(msg)[:200]}, status_code=400)
+    uid = user.get("id")
+    await asyncio.get_event_loop().run_in_executor(
+        None, lambda: sb_request("PATCH", f"/rest/v1/profiles?id=eq.{quote(str(uid))}", {"password_set": True}, service=True)
+    )
+    resp = JSONResponse({"ok": True})
+    if tokens:
+        _set_auth_cookies(resp, tokens)
+    return resp
+
+
+@app.post("/api/auth/update-profile")
+async def auth_update_profile(request: Request, payload: ProfileReq):
+    user, tokens = await _get_session_user(request)
+    if not user:
+        return _auth_json_error()
+    uid = str(user.get("id"))
+    updates = {}
+    if payload.bio is not None:
+        updates["bio"] = payload.bio[:150]
+    if payload.avatar_color and re.match(r"^#[0-9a-fA-F]{6}$", payload.avatar_color):
+        updates["avatar_color"] = payload.avatar_color
+    meta = dict(user.get("user_metadata") or {})
+    if payload.username is not None:
+        username = payload.username.strip().lower()
+        if not USERNAME_RE.match(username):
+            return JSONResponse({"ok": False, "message": "Username must be 3–24 characters: letters, numbers, dot or underscore."}, status_code=400)
+        current = (meta.get("username") or "").strip().lower()
+        prof = await asyncio.get_event_loop().run_in_executor(None, _profile_get, uid)
+        current = ((prof or {}).get("username") or current).strip().lower()
+        if username != current:
+            available = await asyncio.get_event_loop().run_in_executor(None, _username_available, username)
+            if not available:
+                return JSONResponse({"ok": False, "message": "That username is already taken."}, status_code=409)
+            updates["username"] = username
+        meta["username"] = username
+    if payload.nickname is not None:
+        meta["nickname"] = payload.nickname.strip()[:40]
+    if payload.avatar_url is not None:
+        avatar = payload.avatar_url.strip()
+        if avatar and (not avatar.startswith("data:image/jpeg;base64,") or len(avatar) > 120000):
+            return JSONResponse({"ok": False, "message": "Please choose a smaller JPEG profile photo."}, status_code=400)
+        meta["avatar_url"] = avatar
+    if updates:
+        status, data = await asyncio.get_event_loop().run_in_executor(
+            None, lambda: sb_request("PATCH", f"/rest/v1/profiles?id=eq.{quote(uid)}", updates, service=True)
+        )
+        if status not in (200, 204):
+            return JSONResponse({"ok": False, "message": "Could not update profile. Try again."}, status_code=502)
+    if payload.nickname is not None or payload.avatar_url is not None or payload.username is not None:
+        status, data = await asyncio.get_event_loop().run_in_executor(
+            None, lambda: sb_request("PUT", f"/auth/v1/admin/users/{quote(uid)}", {"user_metadata": meta}, service=True)
+        )
+        if status != 200:
+            return JSONResponse({"ok": False, "message": "Could not update account details. Try again."}, status_code=502)
+    resp = JSONResponse({"ok": True, "username": meta.get("username"), "nickname": meta.get("nickname")})
+    if tokens:
+        _set_auth_cookies(resp, tokens)
+    return resp
+
+
+@app.post("/api/auth/session")
+async def auth_session(payload: SessionReq):
+    """Accept tokens from a magic-link / OAuth-style redirect (#fragment) and store as cookies."""
+    if not payload.access_token:
+        return JSONResponse({"ok": False, "message": "Missing token."}, status_code=400)
+    status, user = await asyncio.get_event_loop().run_in_executor(
+        None, lambda: sb_request("GET", "/auth/v1/user", token=payload.access_token)
+    )
+    if status != 200 or not user.get("id"):
+        return JSONResponse({"ok": False, "message": "Invalid or expired link."}, status_code=400)
+    session = {"access_token": payload.access_token, "refresh_token": payload.refresh_token}
+    # Ensure profile
+    uid = user["id"]
+    meta_username = ((user.get("user_metadata") or {}).get("username") or "").strip().lower()
+    def _ensure():
+        if _profile_get(uid) is None:
+            uname = meta_username or ("user_" + re.sub(r"[^a-z0-9]", "", uid)[:10])
+            sb_request("POST", "/rest/v1/profiles", {"id": uid, "username": uname}, service=True)
+        prof = _profile_get(uid)
+        _apply_username(uid, payload.username, (prof or {}).get("username"))
+    await asyncio.get_event_loop().run_in_executor(None, _ensure)
+    needs_password = not ((user.get("user_metadata") or {}).get("password_set"))
+    resp = JSONResponse({"ok": True, "needs_password": bool(needs_password)})
+    return _set_auth_cookies(resp, session)
+
+
+@app.get("/auth/google")
+async def auth_google():
+    callback = "https://grabnova.vercel.app/auth/callback"
+    target = f"{SUPABASE_URL}/auth/v1/authorize?provider=google&redirect_to={quote(callback, safe='')}"
+    return RedirectResponse(url=target, status_code=302)
+
+
+@app.get("/auth/callback", response_class=HTMLResponse)
+async def auth_callback():
+    path = TEMPLATES_DIR / "callback.html"
+    return HTMLResponse(path.read_text(encoding="utf-8") if path.exists() else "<h2>Processing sign-in...</h2>")
+
+
+# ============================================================
+#  AUTH PAGES
+# ============================================================
+def _page(name: str) -> HTMLResponse:
+    p = TEMPLATES_DIR / name
+    if not p.exists():
+        return HTMLResponse("<h2>Page not found</h2>", status_code=404)
+    return HTMLResponse(p.read_text(encoding="utf-8"))
+
+
+@app.get("/login", response_class=HTMLResponse)
+async def page_login():
+    return _page("login.html")
+
+
+@app.get("/signup", response_class=HTMLResponse)
+async def page_signup():
+    return _page("signup.html")
+
+
+@app.get("/verify", response_class=HTMLResponse)
+async def page_verify():
+    return _page("verify.html")
+
+
+@app.get("/setup", response_class=HTMLResponse)
+async def page_setup():
+    return _page("setup.html")
+
+
+@app.get("/profile", response_class=HTMLResponse)
+async def page_profile():
+    return _page("profile.html")
+
+
+# ============================================================
+#  VIDEO ENGINE (yt-dlp + aria2c) -- existing
+# ============================================================
+def which(bin_name: str) -> Optional[str]:
+    return shutil.which(bin_name)
+
+
+def get_aria2c_version() -> Optional[str]:
+    path = which("aria2c")
+    if not path:
+        return None
+    try:
+        out = subprocess.check_output([path, "--version"], text=True, stderr=subprocess.STDOUT, timeout=5)
+        first = out.strip().splitlines()[0] if out.strip() else ""
+        m = re.search(r"(\d+\.\d+(?:\.\d+)?)", first)
+        return m.group(1) if m else first[:40]
+    except Exception:
+        return "installed"
+
+
+def get_ffmpeg_location() -> Optional[str]:
+    """Return ffmpeg binary path: system ffmpeg first, then bundled imageio-ffmpeg."""
+    p = which("ffmpeg")
+    if p:
+        return p
+    try:
+        import imageio_ffmpeg
+        return imageio_ffmpeg.get_ffmpeg_exe()
+    except Exception:
+        return None
+
+
+def get_ytdlp_version() -> str:
+    try:
+        return yt_dlp.version.__version__
+    except Exception:
+        return "unknown"
+
+
+def get_supported_sites_count() -> int:
+    try:
+        extractors = yt_dlp.list_extractors()
+        return len(extractors)
+    except Exception:
+        return 1800
+
+
+def sanitize_filename(name: str) -> str:
+    clean = re.sub(r'[\\/*?:"<>|]', "", name or "")
+    clean = re.sub(r"\s+", " ", clean).strip()
+    return clean[:120] or "video"
+
+
+_cookie_file_cache: dict = {}
+
+
+def _cookie_opts() -> dict:
+    # Owner-provided YouTube cookies (GN_YT_COOKIES env var, Netscape cookies.txt format).
+    raw = (os.environ.get("GN_YT_COOKIES") or "").strip()
+    if not raw:
+        return {}
+    try:
+        import hashlib
+        key = hashlib.sha1(raw.encode("utf-8")).hexdigest()
+        path = _cookie_file_cache.get(key)
+        if not path:
+            fd, path = tempfile.mkstemp(prefix="gnck_", suffix=".txt")
+            os.close(fd)
+            with open(path, "w", encoding="utf-8") as fh:
+                if not raw.startswith("# Netscape"):
+                    fh.write("# Netscape HTTP Cookie File\n")
+                fh.write(raw if raw.endswith("\n") else raw + "\n")
+            for old in list(_cookie_file_cache.values()):
+                try:
+                    os.remove(old)
+                except Exception:
+                    pass
+            _cookie_file_cache.clear()
+            _cookie_file_cache[key] = path
+        return {"cookiefile": path}
+    except Exception:
+        return {}
+
+
+def _base_ydl_opts() -> dict:
+    opts = {
+        "quiet": True,
+        "no_warnings": True,
+        "noplaylist": True,
+        "nocheckcertificate": False,
+        "geo_bypass": True,
+        "retries": 3,
+        "fragment_retries": 3,
+        # yt-dlp enables only Deno by default; production ships QuickJS instead.
+        "js_runtimes": {"quickjs": {}},
+        "socket_timeout": 30,
+        **({"ffmpeg_location": get_ffmpeg_location()} if get_ffmpeg_location() else {}),
+        "http_headers": {
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+        },
+    }
+    opts.update(_cookie_opts())
+    return opts
+
+
+# YouTube "Sign in to confirm you're not a bot" workaround: rotate player clients.
+# android_music / android_vr use the innertube API and usually pass datacenter-IP checks.
+_CLIENT_FALLBACKS: list = [
+    ["android_music"],
+    ["android_vr"],
+    None,
+    ["android"],
+    ["mweb"],
+    ["web_embedded"],
+    ["ios"],
+    ["tv_simply"],
+    ["tv"],
+]
+
+
+def _is_bot_error(err: Exception) -> bool:
+    msg = str(err).lower()
+    return ("sign in to confirm" in msg) or ("not a bot" in msg) or ("confirm you" in msg) or ("use --cookies" in msg)
+
+
+def _is_youtube_url(url: str) -> bool:
+    u = (url or "").lower()
+    return ("youtube.com/" in u) or ("youtu.be/" in u) or ("youtube-nocookie.com/" in u)
+
+
+def _normalize_media_url(url: str) -> str:
+    # Radio/list links (&list=RD...) trigger extra bot checks - reduce to one clean video URL.
+    try:
+        if not _is_youtube_url(url):
+            return url
+        from urllib.parse import urlparse, parse_qs
+        u = urlparse(url.strip())
+        host = (u.hostname or "").lower()
+        vid = None
+        if "youtu.be" in host:
+            vid = u.path.lstrip("/").split("/")[0]
+        else:
+            parts = [p for p in u.path.split("/") if p]
+            if parts and parts[0] == "watch":
+                vid = (parse_qs(u.query).get("v") or [None])[0]
+            elif len(parts) >= 2 and parts[0] in ("shorts", "embed", "live", "v"):
+                vid = parts[1]
+        if vid and re.fullmatch(r"[\w-]{5,20}", vid):
+            return "https://www.youtube.com/watch?v=" + vid
+        return url
+    except Exception:
+        return url
+
+
+def _has_usable_formats(info) -> bool:
+    if not info:
+        return False
+    if info.get("url") and not info.get("formats"):
+        return True
+    for f in info.get("formats") or []:
+        if f.get("ext") != "mhtml" and not str(f.get("format_id", "")).startswith("sb"):
+            return True
+    return False
+
+
+def _extract_info_with_fallback(url: str):
+    url = _normalize_media_url(url)
+    last_err = None
+    first_real_err = None
+    for clients in (_CLIENT_FALLBACKS if _is_youtube_url(url) else [None]):
+        opts = _base_ydl_opts()
+        opts["skip_download"] = True
+        if clients:
+            opts["extractor_args"] = {"youtube": {"player_client": clients}}
+        try:
+            with yt_dlp.YoutubeDL(opts) as ydl:
+                info = ydl.extract_info(url, download=False)
+            if _has_usable_formats(info):
+                return info
+            last_err = Exception("No downloadable formats returned (client=%s)." % (clients or "web"))
+        except Exception as e:
+            if first_real_err is None and not _is_bot_error(e):
+                first_real_err = e
+            last_err = e
+            continue
+    raise first_real_err or last_err or Exception("Could not extract video info.")
+
+
+def _download_with_fallback(url: str, ydl_opts: dict) -> None:
+    url = _normalize_media_url(url)
+    last_err = None
+    first_real_err = None
+    for clients in (_CLIENT_FALLBACKS if _is_youtube_url(url) else [None]):
+        opts = dict(ydl_opts)
+        if clients:
+            opts["extractor_args"] = {"youtube": {"player_client": clients}}
+        try:
+            with yt_dlp.YoutubeDL(opts) as ydl:
+                ydl.download([url])
+            return
+        except Exception as e:
+            if first_real_err is None and not _is_bot_error(e):
+                first_real_err = e
+            last_err = e
+            continue
+    raise first_real_err or last_err or Exception("Download failed.")
+
+
+def _aria2c_downloader_opts() -> dict:
+    aria2c = which("aria2c")
+    if not aria2c:
+        return {}
+    return {
+        "external_downloader": {"default": aria2c, "m3u8": "native", "dash": "native"},
+        "external_downloader_args": {
+            "default": [
+                "--min-split-size=1M", "--max-connection-per-server=16", "--split=16",
+                "--max-concurrent-downloads=16", "--file-allocation=none", "--summary-interval=0",
+                "--console-log-level=warn", "--auto-file-renaming=false", "--allow-overwrite=true",
+            ],
+            "aria2c": [
+                "--min-split-size=1M", "--max-connection-per-server=16", "--split=16",
+                "--max-concurrent-downloads=16", "--file-allocation=none", "--summary-interval=0",
+                "--console-log-level=warn", "--auto-file-renaming=false", "--allow-overwrite=true",
+            ],
+        },
+    }
+
+
+def get_video_info(url: str) -> dict:
+    info = _extract_info_with_fallback(url)
+    if not info:
+        raise ValueError("Could not retrieve video information.")
+
+    if "entries" in info and info.get("entries"):
+        entries = [e for e in info["entries"] if e]
+        if not entries:
+            raise ValueError("No downloadable entries found.")
+        info = entries[0]
+
+    title = info.get("title") or "Video"
+    thumbnail = info.get("thumbnail")
+    duration = info.get("duration")
+    extractor = (info.get("extractor_key") or "Generic").replace("IE", "")
+    extractor = re.sub(r"(?<=[a-z])([A-Z])", r" \1", extractor).strip()
+    formats = info.get("formats") or []
+
+    duration_str = ""
+    if duration:
+        try:
+            total = int(float(duration))
+            m, s = divmod(total, 60)
+            h, m = divmod(m, 60)
+            duration_str = f"{h:d}:{m:02d}:{s:02d}" if h else f"{m:02d}:{s:02d}"
+        except Exception:
+            duration_str = ""
+
+    options = []
+    seen_heights = set()
+    for f in formats:
+        f_id = f.get("format_id")
+        height = f.get("height")
+        vcodec = f.get("vcodec") or "none"
+        acodec = f.get("acodec") or "none"
+        filesize = f.get("filesize") or f.get("filesize_approx")
+        size_str = ""
+        if filesize:
+            try:
+                mb = float(filesize) / (1024 * 1024)
+                size_str = f"{mb:.1f} MB" if mb >= 1 else f"{float(filesize) / 1024:.0f} KB"
+            except Exception:
+                size_str = ""
+
+        if vcodec != "none" and height and height >= 144:
+            quality_label = f"MP4 {height}p"
+            if height >= 2160:
+                quality_label = f"MP4 4K ({height}p)"
+            elif height >= 1440:
+                quality_label = f"MP4 2K ({height}p)"
+            elif height >= 1080:
+                quality_label = "MP4 1080p (Full HD)"
+            elif height >= 720:
+                quality_label = "MP4 720p (HD)"
+            elif height >= 480:
+                quality_label = "MP4 480p"
+            elif height >= 360:
+                quality_label = "MP4 360p"
+
+            if height not in seen_heights:
+                seen_heights.add(height)
+                options.append({
+                    "format_id": f_id,
+                    "height": height,
+                    "quality": quality_label,
+                    "ext": "mp4",
+                    "resolution": f"{f.get('width', '')}x{height}".strip("x"),
+                    "size": size_str,
+                    "has_audio": acodec != "none",
+                    "is_audio": False,
+                })
+
+    options.sort(key=lambda x: x["height"], reverse=True)
+
+    if not options:
+        options.append({
+            "format_id": "best", "height": 720, "quality": "MP4 Best Quality",
+            "ext": "mp4", "resolution": "Default", "size": "", "has_audio": True, "is_audio": False,
+        })
+
+    options.append({
+        "format_id": "bestaudio", "height": 0, "quality": "Audio MP3 (Best Quality)",
+        "ext": "mp3", "resolution": "Audio Only", "size": "", "has_audio": True, "is_audio": True,
+    })
+
+    return {
+        "success": True,
+        "title": title,
+        "thumbnail": thumbnail,
+        "duration": duration_str,
+        "platform": extractor,
+        "url": url,
+        "options": options,
+    }
+
+
+@app.middleware("http")
+async def no_stale_cache(request, call_response):
+    response = await call_response(request)
+    response.headers["Cache-Control"] = "no-store, must-revalidate"
+    response.headers["Pragma"] = "no-cache"
+    return response
+
+
+@app.get("/", response_class=HTMLResponse)
+async def index():
+    index_path = TEMPLATES_DIR / "index.html"
+    if not index_path.exists():
+        return HTMLResponse("<h1>GrabNova</h1><p>Template not found.</p>", status_code=500)
+    return HTMLResponse(index_path.read_text(encoding="utf-8"))
+
+
+@app.post("/api/extract")
+async def extract_api(request: Request, payload: ExtractReq):
+    user, tokens = await _get_session_user(request)
+    if not user:
+        return _auth_json_error()
+    url = (payload.url or "").strip()
+    if not url:
+        return JSONResponse({"success": False, "error": "Please enter a valid video link."}, status_code=400)
+    try:
+        loop = asyncio.get_event_loop()
+        info = await loop.run_in_executor(None, get_video_info, url)
+        resp = JSONResponse(info)
+        if tokens:
+            _set_auth_cookies(resp, tokens)
+        return resp
+    except yt_dlp.utils.DownloadError as e:
+        msg = str(e)
+        msg = re.sub(r"^ERROR:\s*", "", msg)
+        msg = msg.split("\n")[0][:400]
+        low = msg.lower()
+        if ("sign in to confirm" in low) or ("not a bot" in low) or ("use --cookies" in low):
+            msg = ("YouTube is asking for a bot-check from our servers right now. "
+                   "Please try again in a minute - if it keeps happening, contact the site owner.")
+        return JSONResponse({"success": False, "error": f"Could not fetch video: {msg}"}, status_code=400)
+    except Exception as e:
+        return JSONResponse({"success": False, "error": f"Failed to fetch video: {str(e)[:300]}"}, status_code=500)
+
+
+@app.post("/grabnova.php")
+async def grabnova_form_endpoint(request: Request, url_input: str = Form(..., alias="sf_url")):
+    user, tokens = await _get_session_user(request)
+    if not user:
+        return _auth_json_error()
+    url = (url_input or "").strip()
+    if not url:
+        return JSONResponse({"success": False, "error": "Please enter a video URL."}, status_code=400)
+    try:
+        loop = asyncio.get_event_loop()
+        info = await loop.run_in_executor(None, get_video_info, url)
+        return JSONResponse(info)
+    except Exception as e:
+        return JSONResponse({"success": False, "error": str(e)[:300]}, status_code=500)
+
+
+@app.get("/api/download")
+async def download_video(
+    request: Request,
+    url: str = Query(..., description="Video source URL"),
+    format_id: Optional[str] = Query("best", description="yt-dlp format id or height"),
+    is_audio: bool = Query(False, description="Convert to MP3 audio only"),
+    title: Optional[str] = Query("video", description="Video title for download"),
+):
+    user, tokens = await _get_session_user(request)
+    if not user:
+        # Browser navigation (anchor click) -> redirect to login
+        return RedirectResponse(url="/login?next=/", status_code=302)
+    safe_title = sanitize_filename(title or "video")
+    temp_dir = tempfile.mkdtemp(prefix="grabnova_")
+    out_template = os.path.join(temp_dir, f"{safe_title}.%(ext)s")
+
+    common = _base_ydl_opts()
+    common["outtmpl"] = out_template
+
+    if is_audio:
+        ydl_opts = {
+            **common,
+            "format": "bestaudio/best",
+            "postprocessors": [
+                {"key": "FFmpegExtractAudio", "preferredcodec": "mp3", "preferredquality": "192"}
+            ],
+        }
+    else:
+        if format_id and format_id != "best":
+            fid = str(format_id)
+            if fid.isdigit():
+                fmt_str = f"{fid}+bestaudio/{fid}/bestvideo[height<={fid}]+bestaudio/best[height<={fid}]/best"
+            else:
+                fmt_str = f"{fid}+bestaudio/best/{fid}/best"
+        else:
+            fmt_str = "bestvideo+bestaudio/best"
+        ydl_opts = {**common, "format": fmt_str, "merge_output_format": "mp4"}
+
+    aria_opts = _aria2c_downloader_opts()
+    ydl_opts_with_aria = {**ydl_opts, **aria_opts}
+
+    loop = asyncio.get_event_loop()
+    try:
+        if aria_opts:
+            try:
+                await loop.run_in_executor(None, lambda: _download_with_fallback(url, ydl_opts_with_aria))
+            except Exception:
+                for f in os.listdir(temp_dir):
+                    try:
+                        os.remove(os.path.join(temp_dir, f))
+                    except Exception:
+                        pass
+                await loop.run_in_executor(None, lambda: _download_with_fallback(url, ydl_opts))
+        else:
+            await loop.run_in_executor(None, lambda: _download_with_fallback(url, ydl_opts))
+    except yt_dlp.utils.DownloadError as e:
+        shutil.rmtree(temp_dir, ignore_errors=True)
+        msg = re.sub(r"^ERROR:\s*", "", str(e)).split("\n")[0][:400]
+        low = msg.lower()
+        if ("sign in to confirm" in low) or ("not a bot" in low) or ("use --cookies" in low):
+            msg = ("YouTube is asking for a bot-check from our servers right now. "
+                   "Please try again in a minute - if it keeps happening, contact the site owner.")
+        raise HTTPException(status_code=500, detail=f"Download failed: {msg}")
+    except Exception as e:
+        shutil.rmtree(temp_dir, ignore_errors=True)
+        raise HTTPException(status_code=500, detail=f"Download failed: {str(e)[:300]}")
+
+    created_files = [f for f in os.listdir(temp_dir) if os.path.isfile(os.path.join(temp_dir, f))]
+    if not created_files:
+        shutil.rmtree(temp_dir, ignore_errors=True)
+        raise HTTPException(status_code=500, detail="Downloaded file could not be created.")
+
+    created_files.sort(key=lambda f: os.path.getsize(os.path.join(temp_dir, f)), reverse=True)
+    final_filepath = os.path.join(temp_dir, created_files[0])
+    file_size = os.path.getsize(final_filepath)
+    actual_filename = os.path.basename(final_filepath)
+
+    async def iterfile():
+        try:
+            with open(final_filepath, "rb") as f:
+                while True:
+                    chunk = f.read(1024 * 256)
+                    if not chunk:
+                        break
+                    yield chunk
+        finally:
+            try:
+                shutil.rmtree(temp_dir, ignore_errors=True)
+            except Exception:
+                pass
+
+    encoded_filename = quote(actual_filename)
+    content_type = "audio/mpeg" if is_audio else "video/mp4"
+    lower = actual_filename.lower()
+    if lower.endswith(".webm"):
+        content_type = "audio/webm" if is_audio else "video/webm"
+    elif lower.endswith(".m4a"):
+        content_type = "audio/mp4"
+    elif lower.endswith(".mp3"):
+        content_type = "audio/mpeg"
+    elif lower.endswith(".mp4"):
+        content_type = "video/mp4"
+    elif lower.endswith(".mkv"):
+        content_type = "video/x-matroska"
+
+    headers = {
+        "Content-Disposition": f"attachment; filename*=UTF-8''{encoded_filename}",
+        "Content-Length": str(file_size),
+        "Accept-Ranges": "none",
+    }
+    return StreamingResponse(iterfile(), media_type=content_type, headers=headers)
+
+
+@app.get("/api/health")
+async def health():
+    aria2c_version = get_aria2c_version()
+    ytdlp_version = get_ytdlp_version()
+    sites = get_supported_sites_count()
+    return {
+        "status": "ok",
+        "service": "GrabNova Downloader",
+        "engine": {"ytdlp": ytdlp_version, "aria2c": aria2c_version},
+        "ytdlp_version": ytdlp_version,
+        "aria2c_version": aria2c_version,
+        "aria2c_available": bool(aria2c_version),
+        "supported_sites": sites,
+        "extractors": sites,
+        "mode": "yt-dlp + aria2c" if aria2c_version else "yt-dlp",
+    }
+
+
+@app.get("/api/sites")
+async def sites():
+    count = get_supported_sites_count()
+    names = []
+    try:
+        for ie in yt_dlp.list_extractors()[:60]:
+            name = getattr(ie, "IE_NAME", None)
+            if name and name not in ("generic", "Generic"):
+                names.append(name)
+        seen = set()
+        uniq = []
+        for n in names:
+            if n.lower() not in seen:
+                seen.add(n.lower())
+                uniq.append(n)
+        names = uniq[:40]
+    except Exception:
+        names = []
+    return {"supported_sites": count, "sample": names}
+
+
+if __name__ == "__main__":
+    import uvicorn
+
+    port = int(os.environ.get("PORT", 8000))
+    host = os.environ.get("HOST", "0.0.0.0")
+    print("=" * 60)
+    print("  GrabNova - Video Downloader")
+    print(f"  Engine: yt-dlp + aria2c")
+    print(f"  yt-dlp: {get_ytdlp_version()}")
+    print(f"  aria2c: {get_aria2c_version() or 'NOT FOUND'}")
+    print(f"  Supported extractors: {get_supported_sites_count()}")
+    print(f"  Listening on http://{host}:{port}")
+    print("=" * 60)
+    uvicorn.run("app:app", host=host, port=port, reload=False)
