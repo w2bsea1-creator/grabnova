@@ -777,16 +777,26 @@ def _warp_proxy(timeout: float = 25.0) -> Optional[str]:
     if not exe:
         _warp_state["error"] = _warp_state["error"] or "warp-plus not bundled"
         return None
+    log_path = Path("/tmp/warp.log")
     try:
+        Path("/tmp/warp_cache").mkdir(parents=True, exist_ok=True)
+        log_fh = open(log_path, "wb")
         proc = subprocess.Popen(
-            [exe, "-b", f"127.0.0.1:{WARP_PORT}", "--cache-dir", "/tmp/warp_cache"],
-            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            [exe, "-b", f"127.0.0.1:{WARP_PORT}", "--cache-dir", "/tmp/warp_cache", "-v"],
+            stdout=log_fh, stderr=subprocess.STDOUT,
             start_new_session=True)
         _warp_state["proc"] = proc
+
+        def _tail() -> str:
+            try:
+                data = log_path.read_bytes()[-700:]
+                return data.decode("utf-8", "replace").strip()
+            except Exception:  # noqa: BLE001
+                return ""
         deadline = time.time() + timeout
         while time.time() < deadline:
             if proc.poll() is not None:
-                _warp_state["error"] = f"warp-plus exited (rc={proc.returncode})"
+                _warp_state["error"] = f"warp-plus exited (rc={proc.returncode}): {_tail()}"
                 return None
             try:
                 with socket.create_connection(("127.0.0.1", WARP_PORT), timeout=1):
@@ -795,7 +805,7 @@ def _warp_proxy(timeout: float = 25.0) -> Optional[str]:
                     return _warp_state["proxy"]
             except OSError:
                 time.sleep(0.5)
-        _warp_state["error"] = "warp-plus did not open its SOCKS port in time"
+        _warp_state["error"] = f"warp-plus did not open its SOCKS port in time: {_tail()}"
     except Exception as exc:  # noqa: BLE001
         _warp_state["error"] = f"{type(exc).__name__}: {str(exc)[:200]}"
     _log(f"warp: {_warp_state['error']}")
