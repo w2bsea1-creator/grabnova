@@ -52,4 +52,54 @@ if [ ! -x bin/quickjs ]; then
   python3 -c "import shutil,os;shutil.copy2('/tmp/qjs','bin/quickjs');os.chmod('bin/quickjs',0o755);shutil.copy2('/tmp/qjs','bin/qjs');os.chmod('bin/qjs',0o755)" || true
 fi
 rm -f /tmp/qjs
+# --- PO token provider, *script mode* --------------------------------------
+# Builds the bgutil provider server into bin/ so app.py can generate YouTube
+# PO tokens inside this function (no extra host / no extra quota needed).
+# Notes from testing: canvas has no references in the server source (it is only
+# an optional jsdom dependency), so --ignore-scripts is safe and avoids a native
+# build. `npm prune --omit=dev` takes the bundle from ~200MB down to ~71MB.
+# Every step is guarded: a failure here must never break the deployment.
+POT_VER="2.0.2"
+POT_SRC="/tmp/bgutil-pot-src"
+POT_DEST="$PWD/bin/bgutil-pot-server"
+POT_MAX_MB=120
+if [ "${GN_POT_SCRIPT:-on}" != "off" ]; then
+  if [ -f "$POT_DEST/build/main.js" ]; then
+    echo "pot: bundle already present"
+  elif ! command -v git >/dev/null 2>&1 || ! command -v npm >/dev/null 2>&1; then
+    echo "pot: git/npm missing in build image - skipping script mode"
+  else
+    rm -rf "$POT_SRC"
+    if git clone --depth 1 --branch "$POT_VER" https://github.com/Brainicism/bgutil-ytdlp-pot-provider.git "$POT_SRC" >/tmp/pot_clone.log 2>&1; then
+      echo "pot: cloned $POT_VER"
+      if ( cd "$POT_SRC/server" && npm ci --no-audit --no-fund --ignore-scripts >/tmp/pot_npm.log 2>&1 \
+           && npx tsc >/tmp/pot_tsc.log 2>&1 ); then
+        ( cd "$POT_SRC/server" && npm prune --omit=dev >/dev/null 2>&1 ) || true
+        if [ -f "$POT_SRC/server/build/main.js" ] && ( cd "$POT_SRC/server" && timeout 30 node build/main.js --help >/tmp/pot_run.log 2>&1 ); then
+          SIZE_MB=$(du -sm "$POT_SRC/server" | cut -f1)
+          if [ "${SIZE_MB:-999}" -le "$POT_MAX_MB" ]; then
+            rm -rf "$POT_DEST"
+            mkdir -p "$PWD/bin"
+            cp -r "$POT_SRC/server" "$POT_DEST"
+            echo "pot: script mode bundled (${SIZE_MB}MB)"
+          else
+            echo "pot: bundle too large (${SIZE_MB}MB > ${POT_MAX_MB}MB) - skipping"
+          fi
+        else
+          echo "pot: provider server did not start - skipping script mode"
+          tail -5 /tmp/pot_tsc.log /tmp/pot_run.log 2>/dev/null || true
+        fi
+      else
+        echo "pot: npm/tsc failed - skipping script mode"
+        tail -5 /tmp/pot_npm.log /tmp/pot_tsc.log 2>/dev/null || true
+      fi
+    else
+      echo "pot: clone failed - skipping script mode"
+      tail -5 /tmp/pot_clone.log 2>/dev/null || true
+    fi
+    rm -rf "$POT_SRC"
+  fi
+fi
+if command -v node >/dev/null 2>&1; then echo "pot: node $(node --version 2>/dev/null)"; else echo "pot: node NOT available in build image"; fi
+
 echo "fetch_bins done: $(ls -la bin/ 2>/dev/null || echo no-bin)"

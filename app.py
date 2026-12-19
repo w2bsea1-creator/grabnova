@@ -26,6 +26,13 @@ for _p in _extra_bins:
         _os_path = _p + ":" + _os_path
 os.environ["PATH"] = _os_path
 os.environ.setdefault("DENO_DIR", "/tmp/deno_cache")
+# The bgutil script-mode provider caches tokens under $XDG_CACHE_HOME (or
+# $HOME/.cache). $HOME is read-only on Vercel, so point it at /tmp.
+os.environ.setdefault("XDG_CACHE_HOME", "/tmp/gn_cache")
+try:
+    Path(os.environ["XDG_CACHE_HOME"]).mkdir(parents=True, exist_ok=True)
+except Exception:
+    pass
 
 import yt_dlp
 from fastapi import FastAPI, Query, HTTPException, Form, Request, BackgroundTasks
@@ -655,12 +662,51 @@ def sanitize_filename(name: str) -> str:
 # Optional PO-token provider (https://github.com/Brainicism/bgutil-ytdlp-pot-provider).
 # YouTube bot-checks datacenter IPs; a POT provider returns the tokens yt-dlp needs.
 POT_PROVIDER_URL = (os.environ.get("GN_POT_PROVIDER_URL") or "").strip().rstrip("/")
+# Script mode: fetch_bins.sh clones and builds the provider server into bin/, so the
+# token can be generated inside this function (no extra host, no extra quota).
+POT_SCRIPT_HOME = BASE_DIR / "bin" / "bgutil-pot-server"
+POT_SCRIPT_MAIN = POT_SCRIPT_HOME / "build" / "main.js"
 # Optional egress proxy (residential/mobile) - yt-dlp picks it up from here.
 PROXY_URL = (os.environ.get("GN_PROXY_URL") or "").strip()
 
 
 def _log(msg: str) -> None:
     print(f"[grabnova] {msg}", flush=True)
+
+
+_js_runtime_cache: dict = {}
+
+
+def _js_runtime() -> dict:
+    """Locate the JS runtime the bgutil *script* mode needs. Cached per process."""
+    if _js_runtime_cache:
+        return _js_runtime_cache
+    info = {"name": None, "path": None, "version": None}
+    for name in ("node", "deno"):
+        path = shutil.which(name)
+        if not path:
+            continue
+        version = None
+        try:
+            out = subprocess.check_output([path, "--version"], text=True,
+                                          stderr=subprocess.STDOUT, timeout=8).strip()
+            version = out.splitlines()[0][:40] if out else None
+        except Exception:
+            version = "unknown"
+        info = {"name": name, "path": path, "version": version}
+        break
+    _js_runtime_cache.update(info)
+    return _js_runtime_cache
+
+
+def _pot_mode() -> str:
+    """'http' when an external provider is configured, 'script' when the bundled
+    provider is present and a JS runtime exists, otherwise '' (disabled)."""
+    if POT_PROVIDER_URL:
+        return "http"
+    if POT_SCRIPT_MAIN.exists() and _js_runtime().get("name"):
+        return "script"
+    return ""
 
 
 _cookie_file_cache: dict = {}
@@ -749,9 +795,12 @@ def _base_ydl_opts() -> dict:
             "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
         },
     }
-    if POT_PROVIDER_URL:
+    mode = _pot_mode()
+    if mode == "http":
         # Handled by the bgutil-ytdlp-pot-provider plugin installed from requirements.txt.
         opts["extractor_args"] = {"youtubepot-bgutilhttp": {"base_url": POT_PROVIDER_URL}}
+    elif mode == "script":
+        opts["extractor_args"] = {"youtubepot-bgutilscript": {"server_home": str(POT_SCRIPT_HOME)}}
     if PROXY_URL:
         opts["proxy"] = PROXY_URL
     opts.update(_cookie_opts())
@@ -796,7 +845,7 @@ _CLIENT_FALLBACKS_POT: list = [
 
 
 def _client_fallbacks() -> list:
-    return _CLIENT_FALLBACKS_POT if POT_PROVIDER_URL else _CLIENT_FALLBACKS
+    return _CLIENT_FALLBACKS_POT if _pot_mode() else _CLIENT_FALLBACKS
 
 
 def _is_bot_error(err: Exception) -> bool:
@@ -1192,6 +1241,9 @@ async def health():
         "extractors": sites,
         "mode": "yt-dlp + aria2c" if aria2c_version else "yt-dlp",
         "pot_provider": bool(POT_PROVIDER_URL),
+        "pot_mode": _pot_mode() or None,
+        "pot_script_ready": POT_SCRIPT_MAIN.exists(),
+        "js_runtime": _js_runtime().get("version"),
         "proxy": bool(PROXY_URL),
         "cookies": {"lines": cookie_lines, "http_only": cookie_http_only},
     }
@@ -1203,9 +1255,18 @@ async def pot_test(request: Request):
     user, _tokens = await _get_session_user(request)
     if not user:
         return _auth_json_error()
+    mode = _pot_mode()
+    if mode == "script":
+        return {"ok": True, "configured": True, "mode": "script",
+                "server_home": str(POT_SCRIPT_HOME),
+                "js_runtime": _js_runtime(), "main_exists": POT_SCRIPT_MAIN.exists()}
     if not POT_PROVIDER_URL:
-        return JSONResponse({"ok": False, "configured": False,
-                             "message": "GN_POT_PROVIDER_URL is not set."}, status_code=400)
+        return JSONResponse({"ok": False, "configured": False, "mode": None,
+                             "js_runtime": _js_runtime(),
+                             "pot_script_ready": POT_SCRIPT_MAIN.exists(),
+                             "message": "No PO-token provider configured (set GN_POT_PROVIDER_URL "
+                                        "or ship bin/bgutil-pot-server via fetch_bins.sh)."},
+                            status_code=400)
 
     def _ping():
         req = urllib.request.Request(
