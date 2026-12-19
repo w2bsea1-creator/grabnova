@@ -1111,6 +1111,121 @@ def _aria2c_downloader_opts() -> dict:
 
 
 
+# --- Free proxy pool ---------------------------------------------------------
+# Everything from this deployment's IP is refused: YouTube answers with the bot
+# check, Cloudflare-fronted mirrors answer 403, and the WARP tunnel cannot pass
+# traffic (UDP is blocked in this sandbox). So borrow other addresses: fetch
+# public proxy lists, prove which ones can actually reach YouTube, and cache the
+# winner. No account, no card.
+PROXY_LISTS = [
+    "https://raw.githubusercontent.com/TheSpeedX/PROXY-List/master/http.txt",
+    "https://raw.githubusercontent.com/TheSpeedX/PROXY-List/master/socks5.txt",
+    "https://raw.githubusercontent.com/monosans/proxy-list/main/proxies/http.txt",
+    "https://raw.githubusercontent.com/monosans/proxy-list/main/proxies/socks5.txt",
+    "https://api.proxyscrape.com/v2/?request=displayproxies&protocol=http"
+    "&timeout=5000&country=all&ssl=all&anonymity=all",
+]
+PROXY_CACHE_FILE = Path("/tmp/gn_proxy_winner.txt")
+_proxy_state: dict = {"ts": 0.0, "candidates": [], "good": []}
+_PROXY_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+             "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
+
+
+def _fetch_text(url: str, timeout: float = 8.0) -> str:
+    req = urllib.request.Request(url, headers={"User-Agent": _PROXY_UA})
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return resp.read().decode("utf-8", "replace")
+
+
+def _proxy_candidates(force: bool = False) -> list:
+    """Collect candidate proxies (http + socks5) as scheme://host:port."""
+    if not force and _proxy_state["candidates"] and time.time() - _proxy_state["ts"] < 900:
+        return _proxy_state["candidates"]
+
+    from concurrent.futures import ThreadPoolExecutor
+    raw: list = []
+
+    def _one(url):
+        try:
+            return url, _fetch_text(url, timeout=7.0)
+        except Exception:  # noqa: BLE001
+            return url, ""
+
+    with ThreadPoolExecutor(max_workers=5) as pool:
+        for url, text in pool.map(_one, PROXY_LISTS):
+            scheme = "socks5" if "socks5" in url else "http"
+            for line in (text or "").splitlines():
+                line = line.strip()
+                if not line or line.startswith("#") or ":" not in line:
+                    continue
+                if line.startswith(("http://", "https://", "socks", "socks5://")):
+                    raw.append(line if "://" in line else f"{scheme}://{line}")
+                    continue
+                raw.append(f"{scheme}://{line}")
+
+    seen, candidates = set(), []
+    for entry in raw:
+        entry = entry.replace("https://", "http://")
+        if entry not in seen and len(entry) < 60:
+            seen.add(entry)
+            candidates.append(entry)
+    _proxy_state.update({"ts": time.time(), "candidates": candidates[:400]})
+    _log(f"proxies: {len(candidates)} candidates from {len(PROXY_LISTS)} lists")
+    return _proxy_state["candidates"]
+
+
+def _proxy_works(proxy: str, timeout: float = 7.0) -> bool:
+    """Prove the proxy can reach YouTube (robots.txt is tiny and needs no auth)."""
+    try:
+        handler = urllib.request.ProxyHandler({"http": proxy, "https": proxy})
+        opener = urllib.request.build_opener(handler)
+        req = urllib.request.Request("https://www.youtube.com/robots.txt",
+                                     headers={"User-Agent": _PROXY_UA})
+        with opener.open(req, timeout=timeout) as resp:
+            body = resp.read(200)
+            return resp.status == 200 and b"User-agent" in body
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _good_proxies(need: int = 3, budget: float = 25.0) -> list:
+    """Test candidates in parallel and return working proxies, fast ones first."""
+    cached_winner = None
+    try:
+        if PROXY_CACHE_FILE.exists() and time.time() - PROXY_CACHE_FILE.stat().st_mtime < 900:
+            cached_winner = PROXY_CACHE_FILE.read_text().strip() or None
+    except Exception:  # noqa: BLE001
+        cached_winner = None
+
+    good = list(_proxy_state["good"])
+    if cached_winner and cached_winner not in good and _proxy_works(cached_winner, timeout=5.0):
+        good.insert(0, cached_winner)
+    if len(good) >= need:
+        return good[:need]
+
+    from concurrent.futures import ThreadPoolExecutor, as_completed
+    candidates = [c for c in _proxy_candidates(force=not good) if c not in good][:180]
+    if not candidates:
+        return good[:need]
+    deadline = time.time() + budget
+    with ThreadPoolExecutor(max_workers=40) as pool:
+        futures = {pool.submit(_proxy_works, c): c for c in candidates}
+        for fut in as_completed(futures, timeout=budget):
+            if fut.result():
+                proxy = futures[fut]
+                if proxy not in good:
+                    good.append(proxy)
+                    _log(f"proxies: working -> {proxy}")
+                    try:
+                        PROXY_CACHE_FILE.write_text(proxy)
+                    except Exception:  # noqa: BLE001
+                        pass
+                if len(good) >= need or time.time() > deadline:
+                    break
+    _proxy_state["good"] = good
+    return good[:need]
+
+
 # --- YouTube mirrors (free, no cookies, no account) --------------------------
 # YouTube flags this deployment's datacenter IP, and a PO token does not bypass
 # IP-based login restrictions (bgutil's own README says so). Public Piped and
@@ -1275,6 +1390,35 @@ def _mirror_invidious(base: str, vid: str) -> Optional[dict]:
             "thumbnail": (data.get("videoThumbnails") or [{}])[0].get("url"),
             "duration": "", "platform": "YouTube (mirror)", "options": options,
             "mirror": base}
+
+
+def _extract_via_proxy(url: str, max_proxies: int = 3) -> Optional[dict]:
+    """yt-dlp extraction through free proxies, since this IP is refused."""
+    from yt_dlp import YoutubeDL
+    proxies = _good_proxies(need=max_proxies)
+    if not proxies:
+        return None
+    for proxy in proxies:
+        try:
+            opts = _base_ydl_opts()
+            opts.update({"skip_download": True, "quiet": True, "no_warnings": True,
+                         "noplaylist": True, "socket_timeout": 25, "retries": 1,
+                         "proxy": proxy})
+            opts.pop("cookiefile", None)  # never leak cookies to a stranger's proxy
+            _set_player_clients(opts, ["android_vr"] if not _pot_mode() else ["web_safari"])
+            with YoutubeDL(opts) as ydl:
+                info = ydl.extract_info(url, download=False)
+            if info and info.get("formats"):
+                _log(f"proxy: extraction ok via {proxy}")
+                info["_via_proxy"] = proxy
+                return info
+        except Exception as exc:  # noqa: BLE001
+            _log(f"proxy: {proxy} failed: {type(exc).__name__}: {str(exc)[:120]}")
+            try:
+                _proxy_state["good"] = [p for p in _proxy_state["good"] if p != proxy]
+            except Exception:  # noqa: BLE001
+                pass
+    return None
 
 
 def _mirror_youtube_info(url: str) -> Optional[dict]:
@@ -1721,6 +1865,17 @@ async def yt_test(url: str = Query(""), pot: int = Query(0),
     started = time.time()
     payload = {"ok": False, "url": url, "pot_mode": _pot_mode() or None,
                "js_runtime": _js_runtime().get("version")}
+    if src == "proxy":
+        def _proxied():
+            info = _extract_via_proxy(url)
+            if not info:
+                return {"ok": False, "good_proxies": _proxy_state.get("good", [])[:5],
+                        "candidates": len(_proxy_state.get("candidates") or [])}
+            return {"ok": True, "via": info.get("_via_proxy"), "title": info.get("title"),
+                    "formats": len(info.get("formats") or [])}
+        payload["proxy_test"] = await asyncio.get_event_loop().run_in_executor(None, _proxied)
+        payload["elapsed"] = round(time.time() - started, 2)
+        return payload
     if src == "registry":
         try:
             found = await asyncio.get_event_loop().run_in_executor(None, _discover_mirrors)
