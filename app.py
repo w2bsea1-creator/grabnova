@@ -1185,6 +1185,59 @@ def _fmt_options(pairs) -> list:
     return options
 
 
+PIPED_REGISTRY = "https://piped-instances.kavin.rocks/"
+INVIDIOUS_REGISTRY = "https://api.invidious.io/instances.json?sort_by=health"
+
+
+def _discover_mirrors() -> list:
+    """Read the public instance registries so we never depend on a stale list.
+
+    Hardcoded instances rot quickly (live check: 403/410/502/timeouts), while the
+    registries publish which ones are actually up.
+    """
+    cached = _mirror_cache.get("_registry")
+    if cached and cached[0] > time.time():
+        return cached[1]
+
+    found: list = []
+    try:
+        data = _http_json(PIPED_REGISTRY, timeout=8.0)
+        for item in (data if isinstance(data, list) else []):
+            api = str(item.get("api_url") or "").rstrip("/")
+            uptime = item.get("uptime_24h")
+            if api.startswith("http") and (uptime is None or float(uptime) >= 70):
+                found.append(("piped", api))
+    except Exception as exc:  # noqa: BLE001
+        _log(f"registry piped failed: {type(exc).__name__}")
+
+    try:
+        data = _http_json(INVIDIOUS_REGISTRY, timeout=8.0)
+        for entry in (data if isinstance(data, list) else []):
+            if not (isinstance(entry, list) and len(entry) == 2):
+                continue
+            _host, meta = entry
+            if not isinstance(meta, dict) or not meta.get("api"):
+                continue
+            if meta.get("type") != "https" or meta.get("cors") is False:
+                continue
+            health = (meta.get("monitor") or {}).get("uptime")
+            if health is not None and float(health) < 70:
+                continue
+            uri = str(meta.get("uri") or "").rstrip("/")
+            if uri.startswith("http"):
+                found.append(("invidious", uri))
+    except Exception as exc:  # noqa: BLE001
+        _log(f"registry invidious failed: {type(exc).__name__}")
+
+    if found:
+        _mirror_cache["_registry"] = (time.time() + 1800, found[:18])
+        _log(f"registry: {len(found)} live instances")
+        return found[:18]
+    fallback = [("piped", b) for b in YT_MIRRORS_PIPED] + \
+               [("invidious", b) for b in YT_MIRRORS_INVIDIOUS]
+    return fallback
+
+
 def _mirror_piped(base: str, vid: str) -> Optional[dict]:
     data = _http_json(f"{base}/streams/{vid}", timeout=7.0)
     streams = data.get("videoStreams") or []
@@ -1239,8 +1292,18 @@ def _mirror_youtube_info(url: str) -> Optional[dict]:
         return cached[1]
 
     from concurrent.futures import ThreadPoolExecutor, as_completed
-    jobs = [(base, _mirror_piped) for base in YT_MIRRORS_PIPED]
-    jobs += [(base, _mirror_invidious) for base in YT_MIRRORS_INVIDIOUS]
+    kinds = {"piped": _mirror_piped, "invidious": _mirror_invidious}
+    jobs = [(base, kinds.get(kind, _mirror_piped)) for kind, base in _discover_mirrors()]
+    for base in YT_MIRRORS_PIPED:
+        jobs.append((base, _mirror_piped))
+    for base in YT_MIRRORS_INVIDIOUS:
+        jobs.append((base, _mirror_invidious))
+    seen_bases, unique_jobs = set(), []
+    for base, fn in jobs:
+        if base not in seen_bases:
+            seen_bases.add(base)
+            unique_jobs.append((base, fn))
+    jobs = unique_jobs
     errors: list = []
 
     def _call(job):
@@ -1658,6 +1721,15 @@ async def yt_test(url: str = Query(""), pot: int = Query(0),
     started = time.time()
     payload = {"ok": False, "url": url, "pot_mode": _pot_mode() or None,
                "js_runtime": _js_runtime().get("version")}
+    if src == "registry":
+        try:
+            found = await asyncio.get_event_loop().run_in_executor(None, _discover_mirrors)
+        except Exception as exc:  # noqa: BLE001
+            found = []
+            payload["registry_error"] = f"{type(exc).__name__}: {exc}"
+        payload["registry"] = [f"{k}:{b}" for k, b in found][:18]
+        payload["elapsed"] = round(time.time() - started, 2)
+        return payload
     if src == "mirror":
         try:
             mirrored = await asyncio.get_event_loop().run_in_executor(
