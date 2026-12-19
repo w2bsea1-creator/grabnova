@@ -49,8 +49,12 @@ uploaded `cookies.txt` dies after a day or two. The stable fix is a **PO-token p
    provider server into `bin/bgutil-pot-server` (71 MB; `canvas` skipped via
    `--ignore-scripts` because the server never imports it). `app.py` then uses
    `youtubepot-bgutilscript` with `server_home=bin/bgutil-pot-server`.
-   Requirements: `node >= 22` available to the function at runtime, and a writable
-   cache dir — `app.py` sets `XDG_CACHE_HOME=/tmp/gn_cache` for that reason.
+   The Vercel Python runtime has **no node/deno** (`/api/health` reports
+   `js_runtime: null`), so `fetch_bins.sh` also ships the node 22 binary itself,
+   xz-packed to 31 MB (`bin/node.xz`) — 118 MB raw would not fit the bundle.
+   `app.py` unpacks it to `/tmp/gn_node` on first use and puts it on `PATH`; the
+   unpack takes ~2s and happens once per instance. The token cache also needs a
+   writable dir, so `app.py` sets `XDG_CACHE_HOME=/tmp/gn_cache`.
    Set `GN_POT_SCRIPT=off` to skip the bundle during build.
 2. **HTTP mode.** Set `GN_POT_PROVIDER_URL` to an externally hosted provider; it
    takes priority over script mode.
