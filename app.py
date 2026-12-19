@@ -652,13 +652,60 @@ def sanitize_filename(name: str) -> str:
     return clean[:120] or "video"
 
 
+# Optional PO-token provider (https://github.com/Brainicism/bgutil-ytdlp-pot-provider).
+# YouTube bot-checks datacenter IPs; a POT provider returns the tokens yt-dlp needs.
+POT_PROVIDER_URL = (os.environ.get("GN_POT_PROVIDER_URL") or "").strip().rstrip("/")
+# Optional egress proxy (residential/mobile) - yt-dlp picks it up from here.
+PROXY_URL = (os.environ.get("GN_PROXY_URL") or "").strip()
+
+
+def _log(msg: str) -> None:
+    print(f"[grabnova] {msg}", flush=True)
+
+
 _cookie_file_cache: dict = {}
+
+
+def _normalize_cookies(raw: str) -> str:
+    """Accept real newlines and the escaped '\\n' form that pasting into an
+    env-var box sometimes produces. Without this the cookie file is written
+    as one broken line and YouTube silently ignores it."""
+    raw = (raw or "").strip()
+    if not raw:
+        return ""
+    if "\n" not in raw and "\\n" in raw:
+        raw = raw.replace("\\r\\n", "\n").replace("\\n", "\n")
+    if "\t" not in raw and "\\t" in raw:
+        raw = raw.replace("\\t", "\t")
+    return raw
+
+
+def _cookie_line_stats(raw: str) -> tuple:
+    """Return (data_lines, http_only_lines) for a Netscape cookie string."""
+    data = 0
+    http_only = 0
+    for line in _normalize_cookies(raw).splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        if line.startswith("#HttpOnly_"):
+            http_only += 1
+            data += 1
+            continue
+        if line.startswith("#"):
+            continue
+        data += 1
+    return data, http_only
 
 
 def _cookie_opts() -> dict:
     # Owner-provided YouTube cookies (GN_YT_COOKIES env var, Netscape cookies.txt format).
-    raw = (os.environ.get("GN_YT_COOKIES") or "").strip()
+    raw = _normalize_cookies((os.environ.get("GN_YT_COOKIES") or "").strip())
     if not raw:
+        return {}
+    data_lines, http_only = _cookie_line_stats(raw)
+    if data_lines < 1:
+        _log("GN_YT_COOKIES is set but contains no cookie lines - ignoring it")
         return {}
     try:
         import hashlib
@@ -678,8 +725,10 @@ def _cookie_opts() -> dict:
                     pass
             _cookie_file_cache.clear()
             _cookie_file_cache[key] = path
+        _log(f"cookies loaded: {data_lines} lines ({http_only} HttpOnly)")
         return {"cookiefile": path}
-    except Exception:
+    except Exception as e:
+        _log(f"cookie file could not be written: {e}")
         return {}
 
 
@@ -700,8 +749,24 @@ def _base_ydl_opts() -> dict:
             "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
         },
     }
+    if POT_PROVIDER_URL:
+        # Handled by the bgutil-ytdlp-pot-provider plugin installed from requirements.txt.
+        opts["extractor_args"] = {"youtubepot-bgutilhttp": {"base_url": POT_PROVIDER_URL}}
+    if PROXY_URL:
+        opts["proxy"] = PROXY_URL
     opts.update(_cookie_opts())
     return opts
+
+
+def _set_player_clients(opts: dict, clients) -> None:
+    """Merge a youtube player_client hint without dropping other extractor args."""
+    if not clients:
+        return
+    args = dict(opts.get("extractor_args") or {})
+    youtube = dict(args.get("youtube") or {})
+    youtube["player_client"] = list(clients)
+    args["youtube"] = youtube
+    opts["extractor_args"] = args
 
 
 # YouTube "Sign in to confirm you're not a bot" workaround: rotate player clients.
@@ -717,6 +782,21 @@ _CLIENT_FALLBACKS: list = [
     ["tv_simply"],
     ["tv"],
 ]
+
+# With a PO-token provider the web/tv clients can pass bot checks, and they are the
+# only ones that actually consume PO tokens - so try them first.
+_CLIENT_FALLBACKS_POT: list = [
+    ["web_safari"],
+    ["mweb"],
+    ["tv"],
+    ["web_embedded"],
+    ["android_vr"],
+    None,
+]
+
+
+def _client_fallbacks() -> list:
+    return _CLIENT_FALLBACKS_POT if POT_PROVIDER_URL else _CLIENT_FALLBACKS
 
 
 def _is_bot_error(err: Exception) -> bool:
@@ -768,11 +848,10 @@ def _extract_info_with_fallback(url: str):
     url = _normalize_media_url(url)
     last_err = None
     first_real_err = None
-    for clients in (_CLIENT_FALLBACKS if _is_youtube_url(url) else [None]):
+    for clients in (_client_fallbacks() if _is_youtube_url(url) else [None]):
         opts = _base_ydl_opts()
         opts["skip_download"] = True
-        if clients:
-            opts["extractor_args"] = {"youtube": {"player_client": clients}}
+        _set_player_clients(opts, clients)
         try:
             with yt_dlp.YoutubeDL(opts) as ydl:
                 info = ydl.extract_info(url, download=False)
@@ -791,10 +870,9 @@ def _download_with_fallback(url: str, ydl_opts: dict) -> None:
     url = _normalize_media_url(url)
     last_err = None
     first_real_err = None
-    for clients in (_CLIENT_FALLBACKS if _is_youtube_url(url) else [None]):
+    for clients in (_client_fallbacks() if _is_youtube_url(url) else [None]):
         opts = dict(ydl_opts)
-        if clients:
-            opts["extractor_args"] = {"youtube": {"player_client": clients}}
+        _set_player_clients(opts, clients)
         try:
             with yt_dlp.YoutubeDL(opts) as ydl:
                 ydl.download([url])
@@ -1102,6 +1180,7 @@ async def health():
     aria2c_version = get_aria2c_version()
     ytdlp_version = get_ytdlp_version()
     sites = get_supported_sites_count()
+    cookie_lines, cookie_http_only = _cookie_line_stats(os.environ.get("GN_YT_COOKIES") or "")
     return {
         "status": "ok",
         "service": "GrabNova Downloader",
@@ -1112,7 +1191,36 @@ async def health():
         "supported_sites": sites,
         "extractors": sites,
         "mode": "yt-dlp + aria2c" if aria2c_version else "yt-dlp",
+        "pot_provider": bool(POT_PROVIDER_URL),
+        "proxy": bool(PROXY_URL),
+        "cookies": {"lines": cookie_lines, "http_only": cookie_http_only},
     }
+
+
+@app.get("/api/pot-test")
+async def pot_test(request: Request):
+    """Check that this deployment can reach the PO-token provider over HTTP."""
+    user, _tokens = await _get_session_user(request)
+    if not user:
+        return _auth_json_error()
+    if not POT_PROVIDER_URL:
+        return JSONResponse({"ok": False, "configured": False,
+                             "message": "GN_POT_PROVIDER_URL is not set."}, status_code=400)
+
+    def _ping():
+        req = urllib.request.Request(
+            POT_PROVIDER_URL + "/ping", headers={"User-Agent": "GrabNova/3.0"}
+        )
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            return resp.status, resp.read(500).decode("utf-8", "replace")
+
+    try:
+        status, body = await asyncio.get_event_loop().run_in_executor(None, _ping)
+    except Exception as e:
+        return JSONResponse({"ok": False, "configured": True, "url": POT_PROVIDER_URL,
+                             "error": f"{type(e).__name__}: {str(e)[:300]}"}, status_code=502)
+    return {"ok": 200 <= status < 300, "configured": True, "url": POT_PROVIDER_URL,
+            "status": status, "body": body}
 
 
 @app.get("/api/sites")

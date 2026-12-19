@@ -20,7 +20,33 @@ Copy `.env.example` to `.env` (or set these in the Vercel dashboard):
 | `SUPABASE_ANON_KEY` | yes | Public anon key (safe in the browser, guarded by RLS) |
 | `SUPABASE_SERVICE_KEY` | for profiles | Server-side key for profile rows / username lookup / admin updates |
 | `GN_YT_COOKIES` | optional | Netscape-format `cookies.txt` to pass YouTube bot checks |
+| `GN_POT_PROVIDER_URL` | recommended | Base URL of a PO-token provider (see below) — the durable fix for "Sign in to confirm you're not a bot" |
+| `GN_PROXY_URL` | optional | Egress proxy (`http://user:pass@host:port`) passed straight to yt-dlp |
 | `PORT`, `HOST` | optional | Server bind settings (default `8000` / `0.0.0.0`) |
+
+`GET /api/health` reports which of these are active (`pot_provider`, `proxy`, `cookies.lines`).
+
+## Fixing the YouTube bot-check
+
+YouTube blocks datacenter IPs (Vercel, AWS, …) with *"Sign in to confirm you're not a bot"*.
+Cookies alone are not durable — YouTube rotates `__Secure-*PSIDTS` within hours, so an
+uploaded `cookies.txt` dies after a day or two. The stable fix is a **PO-token provider**:
+
+1. Deploy the provider image somewhere free such as Render/Koyeb/Fly:
+   `brainicism/bgutil-ytdlp-pot-provider` (listens on `4416`, health path `/ping`).
+   Docker hints: `EXPOSE 4416` and `--host 0.0.0.0` are already baked into the image,
+   so the platform detects the port automatically — no port setting needed.
+   On free tiers the instance sleeps when idle: ping it every ~10 min (e.g. a free
+   uptime monitor) if you want the first extraction of the day to be fast.
+2. Set `GN_POT_PROVIDER_URL` in Vercel to that URL (e.g. `https://grabnova-pot.onrender.com`)
+   and redeploy.
+3. Sign in and call `GET /api/pot-test` — it proxies `/ping` so you can confirm the
+   function can reach the provider before blaming the extractor.
+
+The plugin (`bgutil-ytdlp-pot-provider` in `requirements.txt`) only activates when
+`GN_POT_PROVIDER_URL` is set; keep `GN_YT_COOKIES` as a secondary fallback. With a
+provider configured the client order switches to PO-token-capable clients
+(`web_safari → mweb → tv → web_embedded → android_vr`).
 
 ## Project structure
 ```
