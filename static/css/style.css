@@ -642,8 +642,10 @@ a:hover {
 
 .features-grid {
   display: grid;
-  grid-template-columns: repeat(4, 1fr);
+  grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 24px;
+  max-width: 820px;
+  margin-inline: auto;
 }
 
 .feature-box {
@@ -848,7 +850,7 @@ a:hover {
     grid-template-columns: 1fr;
   }
   .features-grid {
-    grid-template-columns: repeat(2, 1fr);
+    grid-template-columns: repeat(3, minmax(0, 1fr));
   }
   .footer-top {
     grid-template-columns: 1fr 1fr;
