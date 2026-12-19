@@ -1110,6 +1110,155 @@ def _aria2c_downloader_opts() -> dict:
     }
 
 
+
+# --- YouTube mirrors (free, no cookies, no account) --------------------------
+# YouTube flags this deployment's datacenter IP, and a PO token does not bypass
+# IP-based login restrictions (bgutil's own README says so). Public Piped and
+# Invidious instances do the extraction from their own addresses, so they return
+# working streams without cookies.
+YT_MIRRORS_PIPED = [
+    "https://pipedapi.kavin.rocks",
+    "https://pipedapi.adminforge.de",
+    "https://api.piped.yt",
+    "https://pipedapi.leptons.xyz",
+    "https://pipedapi.reallyaweso.me",
+]
+YT_MIRRORS_INVIDIOUS = [
+    "https://inv.nadeko.net",
+    "https://yewtu.be",
+    "https://invidious.nerdvpn.de",
+    "https://iv.melmac.space",
+    "https://invidious.f5.si",
+]
+_mirror_cache: dict = {}
+
+
+def _youtube_id(url: str) -> Optional[str]:
+    m = re.search(r"(?:[?&]v=|/shorts/|youtu\.be/|/embed/|/live/|/v/)([A-Za-z0-9_-]{11})", url or "")
+    return m.group(1) if m else None
+
+
+def _http_json(url: str, timeout: float = 12.0):
+    req = urllib.request.Request(url, headers={
+        "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
+                      "(KHTML, like Gecko) Chrome/131.0 Safari/537.36",
+        "Accept": "application/json",
+    })
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return json.loads(resp.read().decode("utf-8", "replace"))
+
+
+def _fmt_options(pairs) -> list:
+    """pairs: (direct_url, height, has_audio, size_bytes) -> UI options."""
+    seen, options = set(), []
+    for direct, height, has_audio, size in pairs:
+        if not direct or not height or height < 144 or height in seen:
+            continue
+        seen.add(height)
+        label = f"MP4 {height}p"
+        if height >= 2160:
+            label = f"MP4 4K ({height}p)"
+        elif height >= 1440:
+            label = f"MP4 2K ({height}p)"
+        elif height >= 1080:
+            label = "MP4 1080p (Full HD)"
+        elif height >= 720:
+            label = "MP4 720p (HD)"
+        size_str = ""
+        if size:
+            try:
+                mb = float(size) / (1024 * 1024)
+                size_str = f"{mb:.1f} MB" if mb >= 1 else f"{float(size) / 1024:.0f} KB"
+            except Exception:
+                size_str = ""
+        options.append({
+            "format_id": direct,  # /api/download streams direct URLs as-is
+            "height": height,
+            "quality": label,
+            "ext": "mp4",
+            "resolution": f"{height}p",
+            "size": size_str,
+            "has_audio": has_audio,
+            "is_audio": False,
+        })
+    options.sort(key=lambda x: x["height"], reverse=True)
+    return options
+
+
+def _mirror_youtube_info(url: str) -> Optional[dict]:
+    """Ask public Piped/Invidious instances for streams (no cookies involved)."""
+    vid = _youtube_id(url)
+    if not vid:
+        return None
+    cached = _mirror_cache.get(vid)
+    if cached and cached[0] > time.time():
+        return cached[1]
+    errors = []
+
+    for base in YT_MIRRORS_PIPED:
+        try:
+            data = _http_json(f"{base}/streams/{vid}")
+            streams = data.get("videoStreams") or []
+            muxed = [s for s in streams if not s.get("videoOnly") and (s.get("height") or 0) >= 144]
+            pairs = [(s.get("url"), int(s.get("height") or 0), True,
+                      s.get("contentLength") or 0) for s in muxed]
+            options = _fmt_options(pairs)
+            if not options:
+                video_only = [s for s in streams if (s.get("height") or 0) >= 144]
+                options = _fmt_options([(s.get("url"), int(s.get("height") or 0), False,
+                                         s.get("contentLength") or 0) for s in video_only])
+            if options:
+                options.append({"format_id": "bestaudio", "height": 0,
+                                "quality": "Audio MP3 (Best Quality)", "ext": "mp3",
+                                "resolution": "Audio Only", "size": "",
+                                "has_audio": True, "is_audio": True})
+                info = {"success": True, "title": data.get("title") or "Video",
+                        "thumbnail": data.get("thumbnailUrl"), "duration": "",
+                        "platform": "YouTube (mirror)", "url": url,
+                        "options": options, "mirror": base}
+                _mirror_cache[vid] = (time.time() + 600, info)
+                _log(f"mirror: served {vid} via piped {base}")
+                return info
+            errors.append(f"piped {base}: no streams")
+        except Exception as exc:  # noqa: BLE001
+            errors.append(f"piped {base}: {type(exc).__name__}")
+
+    for base in YT_MIRRORS_INVIDIOUS:
+        try:
+            data = _http_json(f"{base}/api/v1/videos/{vid}")
+            pairs = []
+            for s in (data.get("formatStreams") or []):
+                res = str(s.get("resolution") or "")
+                h = int(re.sub(r"[^0-9]", "", res) or 0)
+                size = (s.get("size") or "")
+                size_b = 0
+                if isinstance(size, str) and size.endswith("MiB"):
+                    try:
+                        size_b = float(size.replace("MiB", "").strip()) * 1024 * 1024
+                    except ValueError:
+                        size_b = 0
+                pairs.append((s.get("url"), h, True, size_b))
+            options = _fmt_options(pairs)
+            if options:
+                options.append({"format_id": "bestaudio", "height": 0,
+                                "quality": "Audio MP3 (Best Quality)", "ext": "mp3",
+                                "resolution": "Audio Only", "size": "",
+                                "has_audio": True, "is_audio": True})
+                info = {"success": True, "title": data.get("title") or "Video",
+                        "thumbnail": (data.get("videoThumbnails") or [{}])[0].get("url"),
+                        "duration": "", "platform": "YouTube (mirror)", "url": url,
+                        "options": options, "mirror": base}
+                _mirror_cache[vid] = (time.time() + 600, info)
+                _log(f"mirror: served {vid} via invidious {base}")
+                return info
+            errors.append(f"invidious {base}: no streams")
+        except Exception as exc:  # noqa: BLE001
+            errors.append(f"invidious {base}: {type(exc).__name__}")
+
+    _log("mirror: all instances failed -> " + "; ".join(errors[:6]))
+    return None
+
+
 def get_video_info(url: str) -> dict:
     info = _extract_info_with_fallback(url)
     if not info:
@@ -1242,7 +1391,19 @@ async def extract_api(request: Request, payload: ExtractReq):
         msg = re.sub(r"^ERROR:\s*", "", msg)
         msg = msg.split("\n")[0][:400]
         low = msg.lower()
-        if ("sign in to confirm" in low) or ("not a bot" in low) or ("use --cookies" in low):
+        bot = ("sign in to confirm" in low) or ("not a bot" in low) or ("use --cookies" in low)
+        if bot and _youtube_id(url):
+            try:
+                mirrored = await asyncio.get_event_loop().run_in_executor(
+                    None, _mirror_youtube_info, url)
+            except Exception:  # noqa: BLE001
+                mirrored = None
+            if mirrored:
+                resp = JSONResponse(mirrored)
+                if tokens:
+                    _set_auth_cookies(resp, tokens)
+                return resp
+        if bot:
             msg = ("YouTube is asking for a bot-check from our servers right now. "
                    "Please try again in a minute - if it keeps happening, contact the site owner.")
         return JSONResponse({"success": False, "error": f"Could not fetch video: {msg}"}, status_code=400)
@@ -1279,6 +1440,32 @@ async def download_video(
         # Browser navigation (anchor click) -> redirect to login
         return RedirectResponse(url="/login?next=/", status_code=302)
     safe_title = sanitize_filename(title or "video")
+    if format_id and str(format_id).startswith("http"):
+        # mirror fallback handed us a ready stream URL - proxy it, no yt-dlp needed
+        ext = "mp3" if is_audio else "mp4"
+
+        def _proxy_stream():
+            req = urllib.request.Request(str(format_id), headers={
+                "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
+                              "(KHTML, like Gecko) Chrome/131.0 Safari/537.36",
+                "Referer": "https://www.youtube.com/",
+            })
+            if request.headers.get("range"):
+                req.add_header("Range", request.headers["range"])
+            return urllib.request.urlopen(req, timeout=60)
+
+        try:
+            upstream = await asyncio.get_event_loop().run_in_executor(None, _proxy_stream)
+        except Exception as exc:  # noqa: BLE001
+            return JSONResponse({"success": False, "error": f"Stream failed: {str(exc)[:200]}"},
+                                status_code=502)
+        headers = {"Content-Disposition": f'attachment; filename="{safe_title}.{ext}"'}
+        for h in ("Content-Length", "Content-Range", "Accept-Ranges"):
+            if upstream.headers.get(h):
+                headers[h] = upstream.headers[h]
+        headers.setdefault("Content-Type", "application/octet-stream")
+        return StreamingResponse(upstream, media_type=headers.pop("Content-Type"),
+                                 headers=headers)
     temp_dir = tempfile.mkdtemp(prefix="grabnova_")
     out_template = os.path.join(temp_dir, f"{safe_title}.%(ext)s")
 
@@ -1445,7 +1632,7 @@ async def pot_test(request: Request):
 @app.get("/api/yt-test")
 async def yt_test(url: str = Query(""), pot: int = Query(0),
                   verbose: int = Query(0), nocookies: int = Query(0),
-                  client: str = Query(""), warp: str = Query("")):
+                  client: str = Query(""), warp: str = Query(""), src: str = Query("")):
     """Public, read-only smoke test: does this deployment still hit the bot check?
 
     Example: /api/yt-test?url=https://www.youtube.com/shorts/UfmcxX3R9Q0
@@ -1458,6 +1645,18 @@ async def yt_test(url: str = Query(""), pot: int = Query(0),
     started = time.time()
     payload = {"ok": False, "url": url, "pot_mode": _pot_mode() or None,
                "js_runtime": _js_runtime().get("version")}
+    if src == "mirror":
+        try:
+            mirrored = await asyncio.get_event_loop().run_in_executor(
+                None, _mirror_youtube_info, url)
+        except Exception as exc:  # noqa: BLE001
+            mirrored = {"success": False, "error": f"{type(exc).__name__}: {exc}"}
+        payload["mirror"] = ({"ok": bool(mirrored), "via": (mirrored or {}).get("mirror"),
+                              "title": (mirrored or {}).get("title"),
+                              "options": [o["quality"] for o in (mirrored or {}).get("options", [])][:6]}
+                             if mirrored else "all instances failed")
+        payload["elapsed"] = round(time.time() - started, 2)
+        return payload
     if pot:
         # Run the bundled provider script directly so a failing runtime is
         # visible instead of being swallowed by yt-dlp.
