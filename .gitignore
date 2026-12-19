@@ -10,8 +10,11 @@ venv/
 .env.*
 !.env.example
 
-# Local binaries installed by setup.sh
+# Local binaries installed by setup.sh / fetch_bins.sh
 bin/
+
+# Generated at build time by patch_fix.py
+app_real.py
 
 # OS / editor
 .DS_Store

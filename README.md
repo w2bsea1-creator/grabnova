@@ -29,13 +29,27 @@ grabnova/
 ├── requirements.txt
 ├── setup.sh               # Installs Python deps + aria2c + ffmpeg if missing
 ├── run.sh                 # Starts the server
-├── templates/
-│   └── index.html         # Main UI
+├── vercel.json            # Vercel function config (300s, includes templates/static/bin)
+├── fetch_bins.sh          # Vercel build step: patches source, installs deps, fetches bin/
+├── patch_fix.py           # Applies the tracked source fixes (idempotent)
+├── patch_a.b64/patch_b.b64# Payload used by patch_fix.py
+├── YOUTUBE_FIX_GUIDE.txt  # Notes on the YouTube bot-check / cookie workaround
+├── templates/             # index, login, signup, verify, setup, profile, callback
 └── static/
     ├── css/style.css
-    ├── js/main.js
+    ├── js/main.js, auth.js
     └── img/               # Logo / icons
 ```
+
+## Deploy (Vercel)
+1. Import the repo in Vercel (framework preset: **Other**).
+2. Set the build command to `bash fetch_bins.sh` — it installs dependencies, applies
+   the source patches and downloads the `aria2c` / `quickjs` binaries into `bin/`.
+3. Add `SUPABASE_URL`, `SUPABASE_ANON_KEY`, `SUPABASE_SERVICE_KEY` (and optionally
+   `GN_YT_COOKIES`) as environment variables, then redeploy.
+
+The `*_patch.py` files at the repo root are one-off generators that were used to build
+the current `app.py` / templates; they are kept for reference and are not imported at runtime.
 
 ## Run locally
 ```bash

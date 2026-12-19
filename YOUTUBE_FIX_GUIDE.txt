@@ -1,0 +1,51 @@
+========================================
+GrabNova - YouTube Bot-Check FULL FIX
+========================================
+
+STATUS:
+- Site LIVE hai: https://grabnova.vercel.app (crash ka root cause mil gaya aur fix ho gaya)
+- Aap ka Alfaaz song (cQq6iLF66Gc) extract ab 1080p formats ke sath WORK karta hai
+- Lekin YouTube ka bot-check abhi bhi KABHI KABHI (waves me) block karta hai
+- PERMANENT FIX = aap ke YouTube cookies (niche complete guide)
+
+----------------------------------------
+COOKIES EXPORT GUIDE (step-by-step):
+----------------------------------------
+1. Chrome/Firefox mein ek NAYA Incognito window kholein (Ctrl+Shift+N)
+
+2. Usi window mein YouTube kholein: https://www.youtube.com
+   -> APNE SPARE Gmail account se sign in karein
+   -> (apne MAIN account se bilkul NA karein)
+
+3. Usi tab mein ye URL kholein: https://www.youtube.com/robots.txt
+   (IMPORTANT: robots.txt page par hi rahein - YouTube ki normal pages
+    dobara na kholein, warni cookies rotate ho jati hain)
+
+4. Chrome Web Store se ye extension install karein:
+   "Get cookies.txt LOCALLY"
+
+5. youtube.com (robots.txt wala tab) par extension ka icon click karein
+   -> "Export" button dabayein
+   -> cookies.txt file download ho jayegi
+
+6. Us file ko Notepad mein kholein aur POORA text copy karke
+   mujhe (is chat mein) paste kar dein
+
+7. Incognito window band kar dein
+   -> YouTube dobara NA kholein us account se
+
+----------------------------------------
+Uske baad MAIN kar doonga:
+----------------------------------------
+- Cookies ko Vercel mein secure env var (GN_YT_COOKIES) mein save
+- Redeploy
+- Test: aap ka song download LIVE test
+- Bot-check error hamesha ke liye khatam
+
+----------------------------------------
+REMINDER (chhota sa kaam):
+----------------------------------------
+Supabase -> Authentication -> Emails -> "Confirm signup" template
+-> subject: {{ .Token }} is your GrabNova verification code
+-> body mein code format (pehle bheja tha) paste kar dein
+   taake users ko saaf 8-digit code mile (magic-link na aaye)
