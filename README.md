@@ -136,3 +136,24 @@ verified without the UI.
 ## Notes
 - For personal/educational use. Respect the terms of service and copyright rules of the sites you download from.
 - Some sites may require cookies/login or may be geo-restricted; yt-dlp's support depends on the upstream extractor.
+
+## YouTube bot check: the free relay (2 minutes, no card)
+
+Vercel's datacenter IPs are refused by YouTube ("Sign in to confirm you're not a
+bot"). PO tokens are generated correctly and still refused, WARP cannot carry
+traffic (UDP is blocked), and every public Piped/Invidious instance answers
+`403`/`410` from those IPs. The one free way to get a different address is a
+Cloudflare Worker - free plan, no card, 100k requests/day.
+
+1. Open <https://dash.cloudflare.com> -> **Workers & Pages** -> **Create** ->
+   **Start with Hello World!** (free, no billing).
+2. Replace `worker.js` with the contents of [`cloudflare-worker/worker.js`](cloudflare-worker/worker.js)
+   and click **Deploy**.
+3. Copy the URL it gives you (`https://grabnova-relay.<you>.workers.dev`).
+4. In Vercel -> project **grabnova** -> **Settings** -> **Environment Variables**,
+   add `GN_RELAY_URL` = that URL (Production), then **Redeploy**.
+
+`/api/health` will then show `"relay": "https://…workers.dev"`. Pasting a YouTube
+link asks the Worker for formats, and `/api/download` streams the bytes back
+through the same Worker (googlevideo URLs only work from the address that minted
+them). Nothing else changes; the other 1700+ sites still download directly.
