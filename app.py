@@ -1319,7 +1319,8 @@ async def pot_test(request: Request):
 
 
 @app.get("/api/yt-test")
-async def yt_test(url: str = Query(""), pot: int = Query(0)):
+async def yt_test(url: str = Query(""), pot: int = Query(0),
+                  verbose: int = Query(0), nocookies: int = Query(0)):
     """Public, read-only smoke test: does this deployment still hit the bot check?
 
     Example: /api/yt-test?url=https://www.youtube.com/shorts/UfmcxX3R9Q0
@@ -1356,11 +1357,31 @@ async def yt_test(url: str = Query(""), pot: int = Query(0)):
         payload["elapsed"] = round(time.time() - started, 2)
         return payload
 
+    lines: list = []
+
+    class _Collector:
+        def debug(self, msg):
+            lines.append(str(msg))
+
+        def info(self, msg):
+            lines.append(str(msg))
+
+        def warning(self, msg):
+            lines.append("WARN " + str(msg))
+
+        def error(self, msg):
+            lines.append("ERR " + str(msg))
+
     def _run() -> dict:
         from yt_dlp import YoutubeDL
         opts = _base_ydl_opts()
         opts.update({"skip_download": True, "quiet": True, "no_warnings": True,
                      "noplaylist": True, "extract_flat": False})
+        if verbose:
+            opts.update({"quiet": False, "no_warnings": False, "verbose": True,
+                         "logger": _Collector()})
+        if nocookies:
+            opts.pop("cookiefile", None)
         with YoutubeDL(opts) as ydl:
             info = ydl.extract_info(url, download=False)
         formats = info.get("formats") or []
@@ -1376,6 +1397,11 @@ async def yt_test(url: str = Query(""), pot: int = Query(0)):
         msg = f"{type(exc).__name__}: {exc}"
         payload["error"] = msg[:600]
         payload["bot_check"] = "Sign in to confirm" in msg or "not a bot" in msg
+    if verbose and lines:
+        keep = ("pot", "bgutil", "token", "bot", "cookie", "client", "player",
+                "ERROR", "WARN", "Traceback")
+        picked = [ln for ln in lines if any(k.lower() in ln.lower() for k in keep)]
+        payload["log"] = [ln[:300] for ln in picked[-40:]]
     payload["elapsed"] = round(time.time() - started, 2)
     return payload
 
