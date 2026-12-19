@@ -52,6 +52,64 @@ if [ ! -x bin/quickjs ]; then
   python3 -c "import shutil,os;shutil.copy2('/tmp/qjs','bin/quickjs');os.chmod('bin/quickjs',0o755);shutil.copy2('/tmp/qjs','bin/qjs');os.chmod('bin/qjs',0o755)" || true
 fi
 rm -f /tmp/qjs
+# --- lean ffmpeg -----------------------------------------------------------
+# imageio-ffmpeg ships one 172MB ffmpeg 9 binary, and the Python function bundle
+# is capped at 225MB total. Swap in a 66MB static build (libx264/aac/mp3lame/
+# opus - enough for merging and remuxing) and drop the oversized one, otherwise
+# there is no room left for the PO-token provider.
+mkdir -p bin
+if [ ! -x bin/ffmpeg ] && command -v npm >/dev/null 2>&1; then
+  TMPFF="/tmp/gn-ffmpeg"
+  rm -rf "$TMPFF" && mkdir -p "$TMPFF"
+  if ( cd "$TMPFF" && npm pack @ffmpeg-installer/linux-x64 >/tmp/ffmpeg_npm.log 2>&1 && tar xzf ./*.tgz >>/tmp/ffmpeg_npm.log 2>&1 ); then
+    if [ -f "$TMPFF/package/ffmpeg" ]; then
+      cp "$TMPFF/package/ffmpeg" bin/ffmpeg && chmod +x bin/ffmpeg
+      if bin/ffmpeg -version >/dev/null 2>&1; then
+        echo "ffmpeg: lean static build installed ($(du -m bin/ffmpeg | cut -f1)MB)"
+      else
+        echo "ffmpeg: downloaded binary is not runnable - keeping bundled one"
+        rm -f bin/ffmpeg
+      fi
+    else
+      echo "ffmpeg: package layout unexpected - keeping bundled one"
+    fi
+  else
+    echo "ffmpeg: download failed - keeping bundled one"
+    tail -3 /tmp/ffmpeg_npm.log 2>/dev/null || true
+  fi
+  rm -rf "$TMPFF"
+fi
+# Only shrink imageio-ffmpeg once a working replacement is in place.
+if [ -x bin/ffmpeg ]; then
+  python3 - <<'PYEOF' || true
+import os
+dirs = []
+try:
+    import imageio_ffmpeg
+    dirs.append(os.path.join(os.path.dirname(imageio_ffmpeg.__file__), "binaries"))
+except Exception:
+    pass
+try:
+    import site
+    dirs += [os.path.join(sp, "imageio_ffmpeg", "binaries") for sp in site.getsitepackages()]
+except Exception:
+    pass
+freed = 0
+for d in dirs:
+    if not os.path.isdir(d):
+        continue
+    for name in os.listdir(d):
+        p = os.path.join(d, name)
+        try:
+            if os.path.isfile(p) and os.path.getsize(p) > 20 * 1024 * 1024:
+                freed += os.path.getsize(p)
+                os.remove(p)
+        except OSError:
+            pass
+print(f"ffmpeg: pruned {freed // (1024 * 1024)}MB of oversized imageio-ffmpeg binaries")
+PYEOF
+fi
+
 # --- PO token provider, *script mode* --------------------------------------
 # Builds the bgutil provider server into bin/ so app.py can generate YouTube
 # PO tokens inside this function (no extra host / no extra quota needed).
@@ -75,6 +133,8 @@ if [ "${GN_POT_SCRIPT:-on}" != "off" ]; then
       if ( cd "$POT_SRC/server" && npm ci --no-audit --no-fund --ignore-scripts >/tmp/pot_npm.log 2>&1 \
            && npx tsc >/tmp/pot_tsc.log 2>&1 ); then
         ( cd "$POT_SRC/server" && npm prune --omit=dev >/dev/null 2>&1 ) || true
+        # source maps are ~15MB and never loaded at runtime
+        find "$POT_SRC/server" -name '*.map' -type f -delete 2>/dev/null || true
         if [ -f "$POT_SRC/server/build/main.js" ] && ( cd "$POT_SRC/server" && timeout 30 node build/main.js --help >/tmp/pot_run.log 2>&1 ); then
           SIZE_MB=$(du -sm "$POT_SRC/server" | cut -f1)
           if [ "${SIZE_MB:-999}" -le "$POT_MAX_MB" ]; then
