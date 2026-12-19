@@ -1247,8 +1247,10 @@ def _mirror_youtube_info(url: str) -> Optional[dict]:
         base, fn = job
         try:
             return base, fn(base, vid), None
+        except urllib.error.HTTPError as exc:  # noqa: BLE001
+            return base, None, f"HTTP {exc.code}"
         except Exception as exc:  # noqa: BLE001
-            return base, None, f"{type(exc).__name__}"
+            return base, None, f"{type(exc).__name__}: {str(exc)[:60]}"
 
     with ThreadPoolExecutor(max_workers=8) as pool:
         futures = [pool.submit(_call, job) for job in jobs]
@@ -1266,6 +1268,7 @@ def _mirror_youtube_info(url: str) -> Optional[dict]:
             errors.append(f"{base}: {err}")
 
     _log("mirror: all instances failed -> " + "; ".join(errors[:5]))
+    _mirror_cache[vid] = (time.time() + 60, {"success": False, "errors": errors[:10]})
     return None
 
 
@@ -1661,6 +1664,9 @@ async def yt_test(url: str = Query(""), pot: int = Query(0),
                 None, _mirror_youtube_info, url)
         except Exception as exc:  # noqa: BLE001
             mirrored = {"success": False, "error": f"{type(exc).__name__}: {exc}"}
+        if mirrored is None:
+            cached_fail = _mirror_cache.get(_youtube_id(url) or "", (0, {}))[1]
+            payload["mirror_errors"] = (cached_fail or {}).get("errors")
         payload["mirror"] = ({"ok": bool(mirrored), "via": (mirrored or {}).get("mirror"),
                               "title": (mirrored or {}).get("title"),
                               "options": [o["quality"] for o in (mirrored or {}).get("options", [])][:6]}
