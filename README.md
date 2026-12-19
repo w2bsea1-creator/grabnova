@@ -43,10 +43,22 @@ uploaded `cookies.txt` dies after a day or two. The stable fix is a **PO-token p
 3. Sign in and call `GET /api/pot-test` — it proxies `/ping` so you can confirm the
    function can reach the provider before blaming the extractor.
 
-The plugin (`bgutil-ytdlp-pot-provider` in `requirements.txt`) only activates when
-`GN_POT_PROVIDER_URL` is set; keep `GN_YT_COOKIES` as a secondary fallback. With a
-provider configured the client order switches to PO-token-capable clients
-(`web_safari → mweb → tv → web_embedded → android_vr`).
+### Two ways to run the provider
+
+1. **Script mode (default, no extra host).** `fetch_bins.sh` clones and builds the
+   provider server into `bin/bgutil-pot-server` (71 MB; `canvas` skipped via
+   `--ignore-scripts` because the server never imports it). `app.py` then uses
+   `youtubepot-bgutilscript` with `server_home=bin/bgutil-pot-server`.
+   Requirements: `node >= 22` available to the function at runtime, and a writable
+   cache dir — `app.py` sets `XDG_CACHE_HOME=/tmp/gn_cache` for that reason.
+   Set `GN_POT_SCRIPT=off` to skip the bundle during build.
+2. **HTTP mode.** Set `GN_POT_PROVIDER_URL` to an externally hosted provider; it
+   takes priority over script mode.
+
+Either way `GET /api/health` shows `pot_mode` (`script` / `http` / `null`),
+`pot_script_ready` and the detected `js_runtime` version. Keep `GN_YT_COOKIES` as a
+secondary fallback; with a provider active the client order switches to
+PO-token-capable clients (`web_safari → mweb → tv → web_embedded → android_vr`).
 
 ## Project structure
 ```
