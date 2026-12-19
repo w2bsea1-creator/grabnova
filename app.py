@@ -1392,6 +1392,73 @@ def _mirror_invidious(base: str, vid: str) -> Optional[dict]:
             "mirror": base}
 
 
+# --- Cloudflare Worker relay (optional, free) --------------------------------
+# Vercel's datacenter IPs are refused by YouTube, so a free Cloudflare Worker can
+# lend its address instead: it asks YouTube for the player response and also
+# serves the bytes (googlevideo URLs only work from the address that minted
+# them). Set GN_RELAY_URL to the deployed worker to switch it on.
+GN_RELAY = (os.getenv("GN_RELAY_URL") or "").strip().rstrip("/")
+
+
+def _relay_enabled() -> bool:
+    return bool(GN_RELAY)
+
+
+def _relay_decode(format_id: str) -> Optional[str]:
+    """relay:<base64url(media url)> -> media url"""
+    import base64
+    raw = str(format_id).split(":", 1)[-1]
+    pad = "=" * (-len(raw) % 4)
+    try:
+        return base64.urlsafe_b64decode(raw + pad).decode("utf-8")
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _relay_info(url: str) -> Optional[dict]:
+    """Ask the relay worker for formats. Returns a UI payload or None."""
+    if not _relay_enabled():
+        return None
+    try:
+        data = _http_json(f"{GN_RELAY}/info?u={quote(url, safe='')}", timeout=25)
+    except Exception as exc:  # noqa: BLE001
+        _log(f"relay: info failed: {type(exc).__name__}: {str(exc)[:120]}")
+        return None
+    if not data or not data.get("ok"):
+        _log(f"relay: {data.get('error') if isinstance(data, dict) else 'no data'}")
+        return None
+
+    options = []
+    for f in data.get("formats") or []:
+        options.append({
+            "format_id": f.get("format_id"),
+            "height": f.get("height") or 0,
+            "quality": f.get("label") or f.get("format_id"),
+            "ext": f.get("ext") or "mp4",
+            "has_audio": bool(f.get("has_audio")),
+            "filesize": f.get("filesize"),
+        })
+    if not options:
+        return None
+
+    duration_str = ""
+    seconds = int(float(data.get("duration") or 0))
+    if seconds:
+        m, sec = divmod(seconds, 60)
+        h, m = divmod(m, 60)
+        duration_str = f"{h:d}:{m:02d}:{sec:02d}" if h else f"{m:02d}:{sec:02d}"
+
+    return {
+        "success": True,
+        "title": data.get("title") or "Video",
+        "thumbnail": data.get("thumbnail"),
+        "duration": duration_str,
+        "platform": "YouTube",
+        "url": url,
+        "options": options,
+    }
+
+
 def _extract_via_proxy(url: str, max_proxies: int = 3) -> Optional[dict]:
     """yt-dlp extraction through free proxies, since this IP is refused."""
     from yt_dlp import YoutubeDL
@@ -1616,6 +1683,16 @@ async def extract_api(request: Request, payload: ExtractReq):
         msg = msg.split("\n")[0][:400]
         low = msg.lower()
         bot = ("sign in to confirm" in low) or ("not a bot" in low) or ("use --cookies" in low)
+        if bot and _relay_enabled():
+            try:
+                relayed = await asyncio.get_event_loop().run_in_executor(None, _relay_info, url)
+            except Exception:  # noqa: BLE001
+                relayed = None
+            if relayed:
+                resp = JSONResponse(relayed)
+                if tokens:
+                    _set_auth_cookies(resp, tokens)
+                return resp
         if bot:
             try:
                 cached = None
@@ -1685,6 +1762,44 @@ async def download_video(
         # Browser navigation (anchor click) -> redirect to login
         return RedirectResponse(url="/login?next=/", status_code=302)
     safe_title = sanitize_filename(title or "video")
+    if format_id and str(format_id).startswith("relay:") and _relay_enabled():
+        media = _relay_decode(format_id)
+        if not media:
+            return JSONResponse({"success": False, "error": "Bad relay format id."}, status_code=400)
+        ext = "mp3" if is_audio else "mp4"
+
+        def _relay_stream():
+            name = f"{safe_title}.{ext}"
+            target = f"{GN_RELAY}/stream?u={quote(media, safe='')}&name={quote(name, safe='')}"
+            req = urllib.request.Request(target, headers={
+                "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
+                              "(KHTML, like Gecko) Chrome/131.0 Safari/537.36",
+            })
+            if request.headers.get("range"):
+                req.add_header("Range", request.headers["range"])
+            return urllib.request.urlopen(req, timeout=120)
+
+        try:
+            upstream = await asyncio.get_event_loop().run_in_executor(None, _relay_stream)
+        except Exception as exc:  # noqa: BLE001
+            return JSONResponse({"success": False, "error": f"Relay failed: {exc}"[:300]},
+                                status_code=502)
+
+        def _pump():
+            while True:
+                chunk = upstream.read(262144)
+                if not chunk:
+                    break
+                yield chunk
+            upstream.close()
+
+        headers = {"Content-Disposition": f'attachment; filename="{safe_title}.{ext}"'}
+        for key in ("Content-Type", "Content-Length", "Content-Range", "Accept-Ranges"):
+            value = upstream.headers.get(key)
+            if value:
+                headers[key] = value
+        return StreamingResponse(_pump(), media_type=headers.pop("Content-Type", "application/octet-stream"),
+                                 headers=headers, status_code=200)
     if format_id and str(format_id).startswith("http"):
         # mirror fallback handed us a ready stream URL - proxy it, no yt-dlp needed
         ext = "mp3" if is_audio else "mp4"
@@ -1835,6 +1950,7 @@ async def health():
         "warp_proxy": next((v["proxy"] for v in _warp_states.values() if v.get("proxy")), None),
         "warp_modes": {m: (v.get("proxy") or v.get("error")) for m, v in _warp_states.items()},
         "proxy": bool(PROXY_URL),
+        "relay": GN_RELAY or None,
         "cookies": {"lines": cookie_lines, "http_only": cookie_http_only},
     }
 
