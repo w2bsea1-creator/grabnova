@@ -1,4 +1,5 @@
 import os
+import time
 import re
 import json
 import shutil
@@ -1315,6 +1316,45 @@ async def pot_test(request: Request):
                              "error": f"{type(e).__name__}: {str(e)[:300]}"}, status_code=502)
     return {"ok": 200 <= status < 300, "configured": True, "url": POT_PROVIDER_URL,
             "status": status, "body": body}
+
+
+@app.get("/api/yt-test")
+async def yt_test(url: str = Query(""), pot: int = Query(0)):
+    """Public, read-only smoke test: does this deployment still hit the bot check?
+
+    Example: /api/yt-test?url=https://www.youtube.com/shorts/UfmcxX3R9Q0
+    Metadata only (no download), YouTube URLs only.
+    """
+    if not url or not re.match(r"^https?://([a-z0-9-]+\.)*(youtube\.com|youtu\.be)/", url, re.I):
+        return JSONResponse({"ok": False,
+                             "error": "pass ?url=https://www.youtube.com/shorts/<id> (YouTube only)"},
+                            status_code=400)
+    started = time.time()
+    payload = {"ok": False, "url": url, "pot_mode": _pot_mode() or None,
+               "js_runtime": _js_runtime().get("version")}
+
+    def _run() -> dict:
+        from yt_dlp import YoutubeDL
+        opts = _base_ydl_opts()
+        opts.update({"skip_download": True, "quiet": True, "no_warnings": True,
+                     "noplaylist": True, "extract_flat": False})
+        with YoutubeDL(opts) as ydl:
+            info = ydl.extract_info(url, download=False)
+        formats = info.get("formats") or []
+        return {"title": info.get("title"), "uploader": info.get("uploader"),
+                "duration": info.get("duration"), "formats": len(formats),
+                "format_ids": [f.get("format_id") for f in formats[:5]],
+                "protocols": sorted({f.get("protocol") for f in formats if f.get("protocol")})[:5]}
+
+    try:
+        payload.update(await asyncio.get_event_loop().run_in_executor(None, _run))
+        payload["ok"] = True
+    except Exception as exc:  # noqa: BLE001
+        msg = f"{type(exc).__name__}: {exc}"
+        payload["error"] = msg[:600]
+        payload["bot_check"] = "Sign in to confirm" in msg or "not a bot" in msg
+    payload["elapsed"] = round(time.time() - started, 2)
+    return payload
 
 
 @app.get("/api/sites")
