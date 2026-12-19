@@ -1185,77 +1185,87 @@ def _fmt_options(pairs) -> list:
     return options
 
 
+def _mirror_piped(base: str, vid: str) -> Optional[dict]:
+    data = _http_json(f"{base}/streams/{vid}", timeout=7.0)
+    streams = data.get("videoStreams") or []
+    muxed = [x for x in streams if not x.get("videoOnly") and (x.get("height") or 0) >= 144]
+    options = _fmt_options([(x.get("url"), int(x.get("height") or 0), True,
+                             x.get("contentLength") or 0) for x in muxed])
+    if not options:
+        options = _fmt_options([(x.get("url"), int(x.get("height") or 0), False,
+                                 x.get("contentLength") or 0)
+                                for x in streams if (x.get("height") or 0) >= 144])
+    if not options:
+        return None
+    return {"success": True, "title": data.get("title") or "Video",
+            "thumbnail": data.get("thumbnailUrl"), "duration": "",
+            "platform": "YouTube (mirror)", "options": options, "mirror": base}
+
+
+def _mirror_invidious(base: str, vid: str) -> Optional[dict]:
+    data = _http_json(f"{base}/api/v1/videos/{vid}", timeout=7.0)
+    pairs = []
+    for x in (data.get("formatStreams") or []):
+        height = int(re.sub(r"[^0-9]", "", str(x.get("resolution") or "")) or 0)
+        size_b = 0
+        size = x.get("size")
+        if isinstance(size, str) and "MiB" in size:
+            try:
+                size_b = float(size.replace("MiB", "").strip()) * 1024 * 1024
+            except ValueError:
+                size_b = 0
+        pairs.append((x.get("url"), height, True, size_b))
+    options = _fmt_options(pairs)
+    if not options:
+        return None
+    return {"success": True, "title": data.get("title") or "Video",
+            "thumbnail": (data.get("videoThumbnails") or [{}])[0].get("url"),
+            "duration": "", "platform": "YouTube (mirror)", "options": options,
+            "mirror": base}
+
+
 def _mirror_youtube_info(url: str) -> Optional[dict]:
-    """Ask public Piped/Invidious instances for streams (no cookies involved)."""
+    """Ask public Piped/Invidious instances for streams - all in parallel.
+
+    YouTube flags this deployment's datacenter IP (a PO token does not bypass
+    IP-based login restrictions), so the instances do the extraction from their
+    own addresses. No cookies, no account, no card.
+    """
     vid = _youtube_id(url)
     if not vid:
         return None
     cached = _mirror_cache.get(vid)
     if cached and cached[0] > time.time():
         return cached[1]
-    errors = []
 
-    for base in YT_MIRRORS_PIPED:
+    from concurrent.futures import ThreadPoolExecutor, as_completed
+    jobs = [(base, _mirror_piped) for base in YT_MIRRORS_PIPED]
+    jobs += [(base, _mirror_invidious) for base in YT_MIRRORS_INVIDIOUS]
+    errors: list = []
+
+    def _call(job):
+        base, fn = job
         try:
-            data = _http_json(f"{base}/streams/{vid}")
-            streams = data.get("videoStreams") or []
-            muxed = [s for s in streams if not s.get("videoOnly") and (s.get("height") or 0) >= 144]
-            pairs = [(s.get("url"), int(s.get("height") or 0), True,
-                      s.get("contentLength") or 0) for s in muxed]
-            options = _fmt_options(pairs)
-            if not options:
-                video_only = [s for s in streams if (s.get("height") or 0) >= 144]
-                options = _fmt_options([(s.get("url"), int(s.get("height") or 0), False,
-                                         s.get("contentLength") or 0) for s in video_only])
-            if options:
-                options.append({"format_id": "bestaudio", "height": 0,
-                                "quality": "Audio MP3 (Best Quality)", "ext": "mp3",
-                                "resolution": "Audio Only", "size": "",
-                                "has_audio": True, "is_audio": True})
-                info = {"success": True, "title": data.get("title") or "Video",
-                        "thumbnail": data.get("thumbnailUrl"), "duration": "",
-                        "platform": "YouTube (mirror)", "url": url,
-                        "options": options, "mirror": base}
-                _mirror_cache[vid] = (time.time() + 600, info)
-                _log(f"mirror: served {vid} via piped {base}")
-                return info
-            errors.append(f"piped {base}: no streams")
+            return base, fn(base, vid), None
         except Exception as exc:  # noqa: BLE001
-            errors.append(f"piped {base}: {type(exc).__name__}")
+            return base, None, f"{type(exc).__name__}"
 
-    for base in YT_MIRRORS_INVIDIOUS:
-        try:
-            data = _http_json(f"{base}/api/v1/videos/{vid}")
-            pairs = []
-            for s in (data.get("formatStreams") or []):
-                res = str(s.get("resolution") or "")
-                h = int(re.sub(r"[^0-9]", "", res) or 0)
-                size = (s.get("size") or "")
-                size_b = 0
-                if isinstance(size, str) and size.endswith("MiB"):
-                    try:
-                        size_b = float(size.replace("MiB", "").strip()) * 1024 * 1024
-                    except ValueError:
-                        size_b = 0
-                pairs.append((s.get("url"), h, True, size_b))
-            options = _fmt_options(pairs)
-            if options:
-                options.append({"format_id": "bestaudio", "height": 0,
-                                "quality": "Audio MP3 (Best Quality)", "ext": "mp3",
-                                "resolution": "Audio Only", "size": "",
-                                "has_audio": True, "is_audio": True})
-                info = {"success": True, "title": data.get("title") or "Video",
-                        "thumbnail": (data.get("videoThumbnails") or [{}])[0].get("url"),
-                        "duration": "", "platform": "YouTube (mirror)", "url": url,
-                        "options": options, "mirror": base}
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        futures = [pool.submit(_call, job) for job in jobs]
+        for fut in as_completed(futures, timeout=20):
+            base, info, err = fut.result()
+            if info:
+                info["url"] = url
+                info["options"].append({"format_id": "bestaudio", "height": 0,
+                                        "quality": "Audio MP3 (Best Quality)", "ext": "mp3",
+                                        "resolution": "Audio Only", "size": "",
+                                        "has_audio": True, "is_audio": True})
                 _mirror_cache[vid] = (time.time() + 600, info)
-                _log(f"mirror: served {vid} via invidious {base}")
+                _log(f"mirror: served {vid} via {base}")
                 return info
-            errors.append(f"invidious {base}: no streams")
-        except Exception as exc:  # noqa: BLE001
-            errors.append(f"invidious {base}: {type(exc).__name__}")
+            errors.append(f"{base}: {err}")
 
-    _log("mirror: all instances failed -> " + "; ".join(errors[:6]))
+    _log("mirror: all instances failed -> " + "; ".join(errors[:5]))
     return None
 
 
