@@ -832,9 +832,11 @@ def _base_ydl_opts() -> dict:
     mode = _pot_mode()
     if mode == "http":
         # Handled by the bgutil-ytdlp-pot-provider plugin installed from requirements.txt.
-        opts["extractor_args"] = {"youtubepot-bgutilhttp": {"base_url": POT_PROVIDER_URL}}
+        opts["extractor_args"] = {"youtubepot-bgutilhttp": {"base_url": [POT_PROVIDER_URL]}}
     elif mode == "script":
-        opts["extractor_args"] = {"youtubepot-bgutilscript": {"server_home": str(POT_SCRIPT_HOME)}}
+        # values must be lists: yt-dlp iterates a bare string character by
+        # character, which silently resolved server_home to '/'
+        opts["extractor_args"] = {"youtubepot-bgutilscript": {"server_home": [str(POT_SCRIPT_HOME)]}}
     if PROXY_URL:
         opts["proxy"] = PROXY_URL
     opts.update(_cookie_opts())
@@ -1320,7 +1322,8 @@ async def pot_test(request: Request):
 
 @app.get("/api/yt-test")
 async def yt_test(url: str = Query(""), pot: int = Query(0),
-                  verbose: int = Query(0), nocookies: int = Query(0)):
+                  verbose: int = Query(0), nocookies: int = Query(0),
+                  client: str = Query("")):
     """Public, read-only smoke test: does this deployment still hit the bot check?
 
     Example: /api/yt-test?url=https://www.youtube.com/shorts/UfmcxX3R9Q0
@@ -1382,6 +1385,9 @@ async def yt_test(url: str = Query(""), pot: int = Query(0),
                          "logger": _Collector()})
         if nocookies:
             opts.pop("cookiefile", None)
+        wanted = [c.strip() for c in client.split(",") if c.strip()] or (
+            _client_fallbacks()[0] or [])
+        _set_player_clients(opts, wanted)
         with YoutubeDL(opts) as ydl:
             info = ydl.extract_info(url, download=False)
         formats = info.get("formats") or []
