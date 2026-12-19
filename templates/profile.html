@@ -1,0 +1,64 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Profile | GrabNova</title>
+  <link rel="icon" type="image/svg+xml" href="/static/img/grabnova-logo.svg?v=4">
+  <link rel="stylesheet" href="/static/css/style.css">
+</head>
+<body class="auth-body">
+  <main class="auth-wrap">
+    <section class="auth-card" id="profile_card">
+      <a href="/" class="auth-logo">
+        <img src="/static/img/grabnova-logo.svg?v=4" alt="GrabNova">
+        <div class="logo-text">Grab<span>Nova</span></div>
+      </a>
+      <button type="button" class="profile-avatar-picker" id="profile_avatar_pick" aria-label="Change profile picture">
+        <span class="profile-avatar" id="profile_avatar">G</span>
+        <span class="avatar-edit-hint">Change photo</span>
+      </button>
+      <input id="profile_avatar_file" type="file" accept="image/*" hidden>
+      <h2 class="auth-title" id="profile_username">@username</h2>
+      <p class="auth-lead" id="profile_email">email@example.com</p>
+
+      <div class="profile-field">
+        <label for="profile_nickname">Nickname</label>
+        <input id="profile_nickname" class="auth-input" type="text" maxlength="40" placeholder="Your display name" autocomplete="nickname">
+      </div>
+      <div class="profile-field">
+        <label for="profile_username_input">Username</label>
+        <div class="profile-handle-input"><span>@</span><input id="profile_username_input" class="auth-input" type="text" maxlength="24" placeholder="yourname" autocomplete="username"></div>
+        <small class="profile-help">3–24 letters, numbers, dots, or underscores.</small>
+      </div>
+
+      <div class="profile-field">
+        <label for="profile_bio">Bio</label>
+        <textarea id="profile_bio" class="auth-input auth-textarea" maxlength="150" placeholder="Tell the world about yourself..."></textarea>
+      </div>
+
+      <div class="profile-field">
+        <label>Avatar color</label>
+        <div class="color-row">
+          <button type="button" class="color-swatch active" data-color="#00a859" style="background:#00a859"></button>
+          <button type="button" class="color-swatch" data-color="#3b82f6" style="background:#3b82f6"></button>
+          <button type="button" class="color-swatch" data-color="#8b5cf6" style="background:#8b5cf6"></button>
+          <button type="button" class="color-swatch" data-color="#ef4444" style="background:#ef4444"></button>
+          <button type="button" class="color-swatch" data-color="#f59e0b" style="background:#f59e0b"></button>
+          <button type="button" class="color-swatch" data-color="#0ea5e9" style="background:#0ea5e9"></button>
+        </div>
+      </div>
+
+      <button id="profile_save" class="auth-btn" type="button">Save</button>
+      <div id="profile_error" class="auth-error"></div>
+      <div id="profile_info" class="auth-info"></div>
+      <div class="auth-divider"><span>OR</span></div>
+      <button id="profile_logout" class="auth-btn auth-btn-ghost" type="button">Log Out</button>
+    </section>
+    <section class="auth-card auth-card-small">
+      <p class="auth-alt"><a href="/">← Back to downloader</a></p>
+    </section>
+  </main>
+  <script src="/static/js/auth.js"></script>
+</body>
+</html>

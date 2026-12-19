@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100" width="100" height="100" role="img" aria-label="GrabNova">
+  <defs>
+    <linearGradient id="bg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#1ec97a"/>
+      <stop offset="100%" stop-color="#0a8f55"/>
+    </linearGradient>
+  </defs>
+  <!-- Hexagon background -->
+  <polygon points="50,5 89,27.5 89,72.5 50,95 11,72.5 11,27.5" fill="url(#bg)"/>
+  <!-- Inner hexagon line -->
+  <polygon points="50,12 82,31 82,69 50,88 18,69 18,31" fill="none" stroke="#ffffff" stroke-opacity="0.25" stroke-width="1.5"/>
+  <!-- S mark (white) -->
+  <path d="M64 33H40c-4.4 0-8 3.1-8 7v2c0 3.9 3.6 7 8 7h16c1.1 0 2 .7 2 1.5V52c0 .8-.9 1.5-2 1.5H34v7.5h26c4.4 0 8-3.1 8-7v-2c0-3.9-3.6-7-8-7H44c-1.1 0-2-.7-2-1.5V42c0-.8.9-1.5 2-1.5h20V33z" fill="#ffffff"/>
+</svg>
