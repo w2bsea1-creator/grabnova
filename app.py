@@ -1483,7 +1483,11 @@ def get_video_info(url: str) -> dict:
     info = _extract_info_with_fallback(url)
     if not info:
         raise ValueError("Could not retrieve video information.")
+    return _info_to_payload(info, url)
 
+
+def _info_to_payload(info: dict, url: str) -> dict:
+    """Turn raw yt-dlp info into the payload the UI renders."""
     if "entries" in info and info.get("entries"):
         entries = [e for e in info["entries"] if e]
         if not entries:
@@ -1612,6 +1616,27 @@ async def extract_api(request: Request, payload: ExtractReq):
         msg = msg.split("\n")[0][:400]
         low = msg.lower()
         bot = ("sign in to confirm" in low) or ("not a bot" in low) or ("use --cookies" in low)
+        if bot:
+            try:
+                cached = None
+                if PROXY_CACHE_FILE.exists() and time.time() - PROXY_CACHE_FILE.stat().st_mtime < 1800:
+                    cached = PROXY_CACHE_FILE.read_text().strip() or None
+            except Exception:  # noqa: BLE001
+                cached = None
+            if cached:
+                try:
+                    proxied = await asyncio.get_event_loop().run_in_executor(
+                        None, _extract_via_proxy, url, 2)
+                except Exception:  # noqa: BLE001
+                    proxied = None
+                if proxied:
+                    try:
+                        resp = JSONResponse(_info_to_payload(proxied, url))
+                        if tokens:
+                            _set_auth_cookies(resp, tokens)
+                        return resp
+                    except Exception:  # noqa: BLE001
+                        pass
         if bot and _youtube_id(url):
             try:
                 mirrored = await asyncio.get_event_loop().run_in_executor(
@@ -1865,6 +1890,27 @@ async def yt_test(url: str = Query(""), pot: int = Query(0),
     started = time.time()
     payload = {"ok": False, "url": url, "pot_mode": _pot_mode() or None,
                "js_runtime": _js_runtime().get("version")}
+    if src == "proxycheck":
+        def _check():
+            cands = _proxy_candidates(force=True)
+            from concurrent.futures import ThreadPoolExecutor, as_completed
+            working = []
+            with ThreadPoolExecutor(max_workers=40) as pool:
+                futs = {pool.submit(_proxy_works, c): c for c in cands[:160]}
+                for fut in as_completed(futs, timeout=18):
+                    if fut.result():
+                        working.append(futs[fut])
+            if working:
+                _proxy_state["good"] = working
+                try:
+                    PROXY_CACHE_FILE.write_text(working[0])
+                except Exception:  # noqa: BLE001
+                    pass
+            return {"candidates": len(cands), "working": working[:5],
+                    "working_count": len(working)}
+        payload["proxycheck"] = await asyncio.get_event_loop().run_in_executor(None, _check)
+        payload["elapsed"] = round(time.time() - started, 2)
+        return payload
     if src == "proxy":
         def _proxied():
             info = _extract_via_proxy(url)
