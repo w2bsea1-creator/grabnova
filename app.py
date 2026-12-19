@@ -1332,6 +1332,29 @@ async def yt_test(url: str = Query(""), pot: int = Query(0)):
     started = time.time()
     payload = {"ok": False, "url": url, "pot_mode": _pot_mode() or None,
                "js_runtime": _js_runtime().get("version")}
+    if pot:
+        # Run the bundled provider script directly so a failing runtime is
+        # visible instead of being swallowed by yt-dlp.
+        def _pot_probe() -> dict:
+            node = _js_runtime().get("path") or "node"
+            env = dict(os.environ)
+            env.setdefault("XDG_CACHE_HOME", "/tmp/gn_cache")
+            out: dict = {"node": node, "cwd": str(POT_SCRIPT_HOME)}
+            try:
+                proc = subprocess.run(
+                    [node, "build/generate_once.js", "-c", "grabnova-probe"],
+                    cwd=str(POT_SCRIPT_HOME), capture_output=True, text=True,
+                    timeout=120, env=env)
+                out["returncode"] = proc.returncode
+                out["stdout_tail"] = (proc.stdout or "")[-800:]
+                out["stderr_tail"] = (proc.stderr or "")[-1200:]
+            except Exception as exc:  # noqa: BLE001
+                out["error"] = f"{type(exc).__name__}: {str(exc)[:300]}"
+            return out
+
+        payload["pot_probe"] = await asyncio.get_event_loop().run_in_executor(None, _pot_probe)
+        payload["elapsed"] = round(time.time() - started, 2)
+        return payload
 
     def _run() -> dict:
         from yt_dlp import YoutubeDL
