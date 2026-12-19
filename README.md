@@ -60,6 +60,16 @@ Either way `GET /api/health` shows `pot_mode` (`script` / `http` / `null`),
 secondary fallback; with a provider active the client order switches to
 PO-token-capable clients (`web_safari → mweb → tv → web_embedded → android_vr`).
 
+## Function size budget
+
+The Python function bundle is capped at **225 MB**, and `imageio-ffmpeg` alone ships a
+**172 MB** ffmpeg 9 binary, which leaves no room for anything else. `fetch_bins.sh`
+therefore installs a **66 MB** static ffmpeg into `bin/ffmpeg` (libx264 / aac / mp3lame /
+opus — enough for merging and remuxing) and only after verifying it runs does it delete
+the oversized bundled binary (~164 MB freed). The provider bundle is trimmed the same
+way: source maps deleted and dev dependencies pruned, 71 MB → 52 MB. If the lean ffmpeg
+cannot be fetched or does not run, nothing is pruned and the bundled binary stays.
+
 ## Project structure
 ```
 grabnova/
