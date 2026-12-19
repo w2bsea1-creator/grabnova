@@ -5,6 +5,7 @@ import json
 import shutil
 import tempfile
 import asyncio
+import socket
 import subprocess
 import urllib.request
 import urllib.error
@@ -733,6 +734,74 @@ def _js_runtime() -> dict:
     return _js_runtime_cache
 
 
+WARP_ZIP = BASE_DIR / "bin" / "warp-plus.zip"
+WARP_DIR = Path("/tmp/warp")
+WARP_PORT = int(os.environ.get("GN_WARP_PORT") or 40000)
+_warp_state: dict = {"proc": None, "proxy": None, "error": None}
+
+
+def _unpack_warp() -> Optional[str]:
+    """Extract the bundled warp-plus binary to /tmp (the only writable path)."""
+    exe = WARP_DIR / "warp-plus"
+    if exe.exists() and os.access(exe, os.X_OK):
+        return str(exe)
+    if not WARP_ZIP.exists():
+        return None
+    try:
+        import zipfile
+        WARP_DIR.mkdir(parents=True, exist_ok=True)
+        with zipfile.ZipFile(WARP_ZIP) as archive:
+            for info in archive.infolist():
+                if info.is_dir() or info.file_size < 1_000_000:
+                    continue
+                exe.write_bytes(archive.read(info))
+                os.chmod(exe, 0o755)
+                return str(exe)
+    except Exception as exc:  # noqa: BLE001
+        _warp_state["error"] = f"unpack failed: {exc}"
+    return None
+
+
+def _warp_proxy(timeout: float = 25.0) -> Optional[str]:
+    """Start warp-plus once per instance and return its SOCKS5 URL.
+
+    YouTube flags Vercel's datacenter IP: a valid PO token alone still returns
+    LOGIN_REQUIRED (verified live). WARP changes the egress IP and needs no root,
+    no TUN device and no account.
+    """
+    if _warp_state["proxy"]:
+        return _warp_state["proxy"]
+    if _warp_state["error"]:
+        return None
+    exe = _unpack_warp()
+    if not exe:
+        _warp_state["error"] = _warp_state["error"] or "warp-plus not bundled"
+        return None
+    try:
+        proc = subprocess.Popen(
+            [exe, "-b", f"127.0.0.1:{WARP_PORT}", "--cache-dir", "/tmp/warp_cache"],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            start_new_session=True)
+        _warp_state["proc"] = proc
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            if proc.poll() is not None:
+                _warp_state["error"] = f"warp-plus exited (rc={proc.returncode})"
+                return None
+            try:
+                with socket.create_connection(("127.0.0.1", WARP_PORT), timeout=1):
+                    _warp_state["proxy"] = f"socks5h://127.0.0.1:{WARP_PORT}"
+                    _log(f"warp: socks5 ready on {WARP_PORT}")
+                    return _warp_state["proxy"]
+            except OSError:
+                time.sleep(0.5)
+        _warp_state["error"] = "warp-plus did not open its SOCKS port in time"
+    except Exception as exc:  # noqa: BLE001
+        _warp_state["error"] = f"{type(exc).__name__}: {str(exc)[:200]}"
+    _log(f"warp: {_warp_state['error']}")
+    return None
+
+
 def _pot_mode() -> str:
     """'http' when an external provider is configured, 'script' when the bundled
     provider is present and a JS runtime exists, otherwise '' (disabled)."""
@@ -1289,6 +1358,9 @@ async def health():
         "pot_mode": _pot_mode() or None,
         "pot_script_ready": POT_SCRIPT_MAIN.exists(),
         "js_runtime": _js_runtime().get("version"),
+        "warp_bundled": WARP_ZIP.exists(),
+        "warp_proxy": _warp_state.get("proxy"),
+        "warp_error": _warp_state.get("error"),
         "proxy": bool(PROXY_URL),
         "cookies": {"lines": cookie_lines, "http_only": cookie_http_only},
     }
@@ -1332,7 +1404,7 @@ async def pot_test(request: Request):
 @app.get("/api/yt-test")
 async def yt_test(url: str = Query(""), pot: int = Query(0),
                   verbose: int = Query(0), nocookies: int = Query(0),
-                  client: str = Query("")):
+                  client: str = Query(""), warp: int = Query(0)):
     """Public, read-only smoke test: does this deployment still hit the bot check?
 
     Example: /api/yt-test?url=https://www.youtube.com/shorts/UfmcxX3R9Q0
@@ -1397,6 +1469,11 @@ async def yt_test(url: str = Query(""), pot: int = Query(0),
         wanted = [c.strip() for c in client.split(",") if c.strip()] or (
             _client_fallbacks()[0] or [])
         _set_player_clients(opts, wanted)
+        if warp:
+            proxy = _warp_proxy()
+            payload["warp"] = proxy or _warp_state.get("error")
+            if proxy:
+                opts["proxy"] = proxy
         with YoutubeDL(opts) as ydl:
             info = ydl.extract_info(url, download=False)
         formats = info.get("formats") or []
