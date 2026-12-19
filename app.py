@@ -1890,24 +1890,50 @@ async def yt_test(url: str = Query(""), pot: int = Query(0),
     started = time.time()
     payload = {"ok": False, "url": url, "pot_mode": _pot_mode() or None,
                "js_runtime": _js_runtime().get("version")}
-    if src == "proxycheck":
+    if src in ("proxycheck", "proxylog"):
+        log_path = Path("/tmp/gn_proxycheck.json")
+        if src == "proxylog" or (log_path.exists() and time.time() - log_path.stat().st_mtime < 600):
+            try:
+                payload["proxycheck_cached"] = json.loads(log_path.read_text())
+                payload["elapsed"] = round(time.time() - started, 2)
+                return payload
+            except Exception:  # noqa: BLE001
+                pass
+
         def _check():
+            began = time.time()
             cands = _proxy_candidates(force=True)
             from concurrent.futures import ThreadPoolExecutor, as_completed
             working = []
-            with ThreadPoolExecutor(max_workers=40) as pool:
-                futs = {pool.submit(_proxy_works, c): c for c in cands[:160]}
+            pool = ThreadPoolExecutor(max_workers=60)
+            try:
+                futs = {pool.submit(_proxy_works, c, 6.0): c for c in cands[:200]}
                 for fut in as_completed(futs, timeout=18):
-                    if fut.result():
+                    try:
+                        ok = fut.result()
+                    except Exception:  # noqa: BLE001
+                        ok = False
+                    if ok:
                         working.append(futs[fut])
+                        if len(working) >= 3:
+                            break
+                    if time.time() - began > 22:
+                        break
+            except Exception:  # noqa: BLE001
+                pass
+            finally:
+                pool.shutdown(wait=False)
+            result = {"candidates": len(cands), "working": working[:5],
+                      "working_count": len(working),
+                      "seconds": round(time.time() - began, 1)}
             if working:
                 _proxy_state["good"] = working
                 try:
                     PROXY_CACHE_FILE.write_text(working[0])
+                    log_path.write_text(json.dumps(result))
                 except Exception:  # noqa: BLE001
                     pass
-            return {"candidates": len(cands), "working": working[:5],
-                    "working_count": len(working)}
+            return result
         payload["proxycheck"] = await asyncio.get_event_loop().run_in_executor(None, _check)
         payload["elapsed"] = round(time.time() - started, 2)
         return payload
