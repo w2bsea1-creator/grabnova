@@ -675,6 +675,35 @@ def _log(msg: str) -> None:
 
 
 _js_runtime_cache: dict = {}
+POT_NODE_XZ = BASE_DIR / "bin" / "node.xz"
+POT_NODE_DIR = Path("/tmp/gn_node")
+
+
+def _unpack_pot_node() -> Optional[str]:
+    """The Python runtime has no node, so fetch_bins.sh ships an xz-packed copy
+    of the node binary. Unpack it to /tmp (writable, unlike /) on first use."""
+    target = POT_NODE_DIR / "node"
+    if target.exists() and os.access(target, os.X_OK):
+        return str(target)
+    if not POT_NODE_XZ.exists():
+        return None
+    try:
+        import lzma
+        POT_NODE_DIR.mkdir(parents=True, exist_ok=True)
+        tmp = POT_NODE_DIR / "node.tmp"
+        with lzma.open(POT_NODE_XZ, "rb") as src, open(tmp, "wb") as dst:
+            while True:
+                chunk = src.read(4 * 1024 * 1024)
+                if not chunk:
+                    break
+                dst.write(chunk)
+        os.chmod(tmp, 0o755)
+        tmp.replace(target)
+        _log(f"node unpacked to {target}")
+        return str(target)
+    except Exception as exc:  # noqa: BLE001
+        _log(f"node unpack failed: {exc}")
+        return None
 
 
 def _js_runtime() -> dict:
@@ -682,6 +711,10 @@ def _js_runtime() -> dict:
     if _js_runtime_cache:
         return _js_runtime_cache
     info = {"name": None, "path": None, "version": None}
+    bundled = None if shutil.which("node") else _unpack_pot_node()
+    if bundled:
+        # the provider plugin execs a bare `node`, so it has to be on PATH
+        os.environ["PATH"] = str(POT_NODE_DIR) + os.pathsep + os.environ.get("PATH", "")
     for name in ("node", "deno"):
         path = shutil.which(name)
         if not path:

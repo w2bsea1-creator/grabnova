@@ -110,6 +110,38 @@ print(f"ffmpeg: pruned {freed // (1024 * 1024)}MB of oversized imageio-ffmpeg bi
 PYEOF
 fi
 
+# --- JS runtime for script mode --------------------------------------------
+# The Python runtime image has no node/deno (/api/health reported
+# js_runtime: null), so ship the node binary itself: 118MB raw is impossible in
+# a 225MB bundle, so it is stored xz-packed (~27MB) and unpacked into /tmp on
+# first use by app.py.
+mkdir -p bin
+if [ ! -f bin/node.xz ] && command -v npm >/dev/null 2>&1; then
+  TMPNODE="/tmp/gn-node"
+  rm -rf "$TMPNODE" && mkdir -p "$TMPNODE"
+  if ( cd "$TMPNODE" && npm pack node-linux-x64@22.20.0 >/tmp/node_npm.log 2>&1 && tar xzf ./*.tgz package/bin/node >>/tmp/node_npm.log 2>&1 ); then
+    if [ -x "$TMPNODE/package/bin/node" ] && "$TMPNODE/package/bin/node" --version >/dev/null 2>&1; then
+      python3 - "$TMPNODE/package/bin/node" "$PWD/bin/node.xz" <<'PYEOF' || true
+import lzma, shutil, sys
+src, dst = sys.argv[1], sys.argv[2]
+with open(src, "rb") as fh, lzma.open(dst, "wb", preset=3) as out:
+    shutil.copyfileobj(fh, out, 4 * 1024 * 1024)
+PYEOF
+      if [ -f bin/node.xz ]; then
+        echo "node: bundled $(du -m bin/node.xz | cut -f1)MB xz ($("$TMPNODE/package/bin/node" --version))"
+      else
+        echo "node: xz packing failed - script mode will stay off"
+      fi
+    else
+      echo "node: downloaded binary did not run - script mode will stay off"
+    fi
+  else
+    echo "node: package download failed - script mode will stay off"
+    tail -3 /tmp/node_npm.log 2>/dev/null || true
+  fi
+  rm -rf "$TMPNODE"
+fi
+
 # --- PO token provider, *script mode* --------------------------------------
 # Builds the bgutil provider server into bin/ so app.py can generate YouTube
 # PO tokens inside this function (no extra host / no extra quota needed).
