@@ -837,6 +837,15 @@ def _base_ydl_opts() -> dict:
         # values must be lists: yt-dlp iterates a bare string character by
         # character, which silently resolved server_home to '/'
         opts["extractor_args"] = {"youtubepot-bgutilscript": {"server_home": [str(POT_SCRIPT_HOME)]}}
+    if mode:
+        # yt-dlp's default fetch_pot=auto only fetches a token when a client marks
+        # it required, which is why the live run got LOGIN_REQUIRED with a working
+        # provider and no token fetch in the log.
+        args = dict(opts.get("extractor_args") or {})
+        youtube = dict(args.get("youtube") or {})
+        youtube.setdefault("fetch_pot", ["always"])
+        args["youtube"] = youtube
+        opts["extractor_args"] = args
     if PROXY_URL:
         opts["proxy"] = PROXY_URL
     opts.update(_cookie_opts())
