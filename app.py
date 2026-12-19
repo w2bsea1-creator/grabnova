@@ -762,53 +762,84 @@ def _unpack_warp() -> Optional[str]:
     return None
 
 
-def _warp_proxy(timeout: float = 25.0) -> Optional[str]:
-    """Start warp-plus once per instance and return its SOCKS5 URL.
+# warp-plus modes to try, cheapest and most likely first. `scan` probes many
+# Cloudflare endpoints, `cfon` chains through Psiphon (TCP-heavy, so it still has
+# a chance where the pure-UDP WireGuard path is blocked).
+_WARP_MODES = {
+    "default": [],
+    "ipv4": ["-4"],
+    "scan": ["--scan"],
+    "gool": ["--gool"],
+    "cfon": ["--cfon", "--country", "US"],
+}
+_warp_states: dict = {}
+
+
+def _warp_proxy(mode: str = "default", timeout: float = 25.0) -> Optional[str]:
+    """Start warp-plus once per instance/mode and return its SOCKS5 URL.
 
     YouTube flags Vercel's datacenter IP: a valid PO token alone still returns
     LOGIN_REQUIRED (verified live). WARP changes the egress IP and needs no root,
     no TUN device and no account.
     """
-    if _warp_state["proxy"]:
-        return _warp_state["proxy"]
-    if _warp_state["error"]:
+    mode = (mode or "default").lower()
+    if mode in ("1", "on", "yes", "true"):
+        mode = "default"
+    if mode == "auto":
+        # first mode that actually opens its SOCKS port wins; the pure UDP path is
+        # cheap to test but was seen failing on the deployment, so scan/cfon follow
+        for candidate, budget in (("default", 15.0), ("ipv4", 15.0),
+                                  ("scan", 45.0), ("cfon", 45.0)):
+            if proxy := _warp_proxy(candidate, timeout=budget):
+                return proxy
+        return None
+    if mode not in _WARP_MODES:
+        mode = "default"
+    state = _warp_states.setdefault(
+        mode, {"proc": None, "proxy": None, "error": None, "log": str(Path(f"/tmp/warp-{mode}.log"))})
+    if state["proxy"]:
+        return state["proxy"]
+    if state["error"]:
         return None
     exe = _unpack_warp()
     if not exe:
-        _warp_state["error"] = _warp_state["error"] or "warp-plus not bundled"
+        state["error"] = _warp_state.get("error") or "warp-plus not bundled"
         return None
-    log_path = Path("/tmp/warp.log")
+    log_path = Path(state["log"])
+    base_port = WARP_PORT + list(_WARP_MODES).index(mode)
     try:
         Path("/tmp/warp_cache").mkdir(parents=True, exist_ok=True)
         log_fh = open(log_path, "wb")
         proc = subprocess.Popen(
-            [exe, "-b", f"127.0.0.1:{WARP_PORT}", "--cache-dir", "/tmp/warp_cache", "-v"],
+            [exe, "-b", f"127.0.0.1:{base_port}", "--cache-dir", "/tmp/warp_cache",
+             "-v", *_WARP_MODES[mode]],
             stdout=log_fh, stderr=subprocess.STDOUT,
             start_new_session=True)
-        _warp_state["proc"] = proc
+        state["proc"] = proc
 
         def _tail() -> str:
             try:
-                data = log_path.read_bytes()[-700:]
+                data = log_path.read_bytes()[-600:]
                 return data.decode("utf-8", "replace").strip()
             except Exception:  # noqa: BLE001
                 return ""
+
         deadline = time.time() + timeout
         while time.time() < deadline:
             if proc.poll() is not None:
-                _warp_state["error"] = f"warp-plus exited (rc={proc.returncode}): {_tail()}"
+                state["error"] = f"[{mode}] exited (rc={proc.returncode}): {_tail()}"
                 return None
             try:
-                with socket.create_connection(("127.0.0.1", WARP_PORT), timeout=1):
-                    _warp_state["proxy"] = f"socks5h://127.0.0.1:{WARP_PORT}"
-                    _log(f"warp: socks5 ready on {WARP_PORT}")
-                    return _warp_state["proxy"]
+                with socket.create_connection(("127.0.0.1", base_port), timeout=1):
+                    state["proxy"] = f"socks5h://127.0.0.1:{base_port}"
+                    _log(f"warp[{mode}]: socks5 ready on {base_port}")
+                    return state["proxy"]
             except OSError:
                 time.sleep(0.5)
-        _warp_state["error"] = f"warp-plus did not open its SOCKS port in time: {_tail()}"
+        state["error"] = f"[{mode}] socks port never opened: {_tail()}"
     except Exception as exc:  # noqa: BLE001
-        _warp_state["error"] = f"{type(exc).__name__}: {str(exc)[:200]}"
-    _log(f"warp: {_warp_state['error']}")
+        state["error"] = f"[{mode}] {type(exc).__name__}: {str(exc)[:160]}"
+    _log(f"warp: {state['error']}")
     return None
 
 
@@ -1369,8 +1400,8 @@ async def health():
         "pot_script_ready": POT_SCRIPT_MAIN.exists(),
         "js_runtime": _js_runtime().get("version"),
         "warp_bundled": WARP_ZIP.exists(),
-        "warp_proxy": _warp_state.get("proxy"),
-        "warp_error": _warp_state.get("error"),
+        "warp_proxy": next((v["proxy"] for v in _warp_states.values() if v.get("proxy")), None),
+        "warp_modes": {m: (v.get("proxy") or v.get("error")) for m, v in _warp_states.items()},
         "proxy": bool(PROXY_URL),
         "cookies": {"lines": cookie_lines, "http_only": cookie_http_only},
     }
@@ -1414,7 +1445,7 @@ async def pot_test(request: Request):
 @app.get("/api/yt-test")
 async def yt_test(url: str = Query(""), pot: int = Query(0),
                   verbose: int = Query(0), nocookies: int = Query(0),
-                  client: str = Query(""), warp: int = Query(0)):
+                  client: str = Query(""), warp: str = Query("")):
     """Public, read-only smoke test: does this deployment still hit the bot check?
 
     Example: /api/yt-test?url=https://www.youtube.com/shorts/UfmcxX3R9Q0
@@ -1480,8 +1511,8 @@ async def yt_test(url: str = Query(""), pot: int = Query(0),
             _client_fallbacks()[0] or [])
         _set_player_clients(opts, wanted)
         if warp:
-            proxy = _warp_proxy()
-            payload["warp"] = proxy or _warp_state.get("error")
+            proxy = _warp_proxy(warp, timeout=75.0 if warp in ("scan", "cfon", "gool") else 30.0)
+            payload["warp"] = proxy or _warp_states.get(warp, {}).get("error")
             if proxy:
                 opts["proxy"] = proxy
         with YoutubeDL(opts) as ydl:
