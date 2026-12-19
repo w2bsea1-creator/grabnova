@@ -142,6 +142,38 @@ PYEOF
   rm -rf "$TMPNODE"
 fi
 
+# --- WARP egress (free) -----------------------------------------------------
+# A valid PO token is not enough on Vercel: YouTube flags the datacenter IP and
+# returns LOGIN_REQUIRED even when a token was generated (verified live). WARP
+# gives a userspace WireGuard tunnel with a local SOCKS5 proxy - no root, no TUN,
+# no account and no card.
+WARP_VER="v1.2.6"
+if [ "${GN_WARP_BUNDLE:-on}" != "off" ] && [ ! -f bin/warp-plus.zip ]; then
+  mkdir -p bin
+  if curl -fsSL --retry 2 -o /tmp/warp-plus.zip \
+      "https://github.com/bepass-org/warp-plus/releases/download/$WARP_VER/warp-plus_linux-amd64.zip"; then
+    if python3 - <<'PYEOF'
+import zipfile, sys
+try:
+    with zipfile.ZipFile('/tmp/warp-plus.zip') as z:
+        big = [i for i in z.infolist() if not i.is_dir() and i.file_size > 1_000_000]
+        if not big:
+            sys.exit(1)
+except Exception:
+    sys.exit(1)
+PYEOF
+    then
+      cp /tmp/warp-plus.zip bin/warp-plus.zip
+      echo "warp: bundled $(du -m bin/warp-plus.zip | cut -f1)MB ($WARP_VER)"
+    else
+      echo "warp: archive layout unexpected - skipping"
+    fi
+  else
+    echo "warp: download failed - skipping"
+  fi
+  rm -f /tmp/warp-plus.zip
+fi
+
 # --- PO token provider, *script mode* --------------------------------------
 # Builds the bgutil provider server into bin/ so app.py can generate YouTube
 # PO tokens inside this function (no extra host / no extra quota needed).
