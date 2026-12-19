@@ -42,11 +42,16 @@ grabnova/
 ```
 
 ## Deploy (Vercel)
-1. Import the repo in Vercel (framework preset: **Other**).
-2. Set the build command to `bash fetch_bins.sh` — it installs dependencies, applies
-   the source patches and downloads the `aria2c` / `quickjs` binaries into `bin/`.
+1. Import the repo in Vercel (framework preset: **FastAPI** / **Other**).
+2. The build command is already committed in `vercel.json`
+   (`bash fetch_bins.sh`) — it installs dependencies, applies the source patches
+   and downloads the `aria2c` / `quickjs` binaries into `bin/`. A project-level
+   build command in the Vercel dashboard, if set, overrides `vercel.json`.
 3. Add `SUPABASE_URL`, `SUPABASE_ANON_KEY`, `SUPABASE_SERVICE_KEY` (and optionally
    `GN_YT_COOKIES`) as environment variables, then redeploy.
+
+After a successful build `GET /api/health` should report
+`"aria2c_available": true` and `"mode": "yt-dlp + aria2c"`.
 
 The `*_patch.py` files at the repo root are one-off generators that were used to build
 the current `app.py` / templates; they are kept for reference and are not imported at runtime.
