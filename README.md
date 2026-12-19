@@ -123,6 +123,12 @@ python3 app.py
 Then open http://localhost:8000
 
 ## API
+
+\`GET /api/yt-test?url=<youtube-url>\` — public smoke test: extracts metadata only and reports
+\`bot_check: true/false\` alongside \`pot_mode\` and \`js_runtime\`, so the bot-check fix can be
+verified without the UI.
+
+## API (full)
 - `POST /api/extract` — body: `{ "url": "<video-url>" }` → returns title/thumbnail/duration/options
 - `GET /api/download?url=...&format_id=...&is_audio=...&title=...` → streams the file
 - `GET /api/health` — engine status (yt-dlp/aria2c versions, supported sites count)
