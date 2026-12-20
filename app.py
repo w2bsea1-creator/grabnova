@@ -1521,7 +1521,7 @@ def _relay_failure(exc: Exception) -> str:
 _RELAY_WINDOW = 10 * 1024 * 1024
 _RELAY_WINDOW_STEPS = (10 * 1024 * 1024, 2 * 1024 * 1024, 512 * 1024,
                        128 * 1024, 32 * 1024)
-APP_REV = "win-7"
+APP_REV = "win-8"
 
 
 def _relay_open(media: str, client: Optional[str] = None,
@@ -1580,7 +1580,7 @@ def _relay_stream_windows(pick: dict, start: int = 0, total: Optional[int] = Non
                 continue
             # Even a tiny window is refused: this URL is burnt. Ask for a newly
             # minted one and continue from the same byte.
-            fresh = refresh() if (refresh and refreshes < 8) else None
+            fresh = refresh(pick) if (refresh and refreshes < 8) else None
             if fresh and fresh.get("format_id") != pick.get("format_id"):
                 pick = fresh
                 media = _relay_decode(pick["format_id"])
@@ -2219,8 +2219,7 @@ def _relay_muxed_file(info: dict, safe_title: str, video: Optional[dict] = None,
     try:
         for target, opt in ((vpath, video), (apath, audio)):
             with open(target, "wb") as fh:
-                for chunk in _relay_stream_windows(
-                        opt, refresh=(lambda o=opt: refresh(o)) if refresh else None):
+                for chunk in _relay_stream_windows(opt, refresh=refresh):
                     fh.write(chunk)
         cmd = [ffmpeg, "-y", "-loglevel", "error", "-i", str(vpath), "-i", str(apath),
                "-c", "copy", "-map", "0:v:0", "-map", "1:a:0"]
