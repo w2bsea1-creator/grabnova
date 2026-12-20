@@ -1527,7 +1527,7 @@ def _relay_failure(exc: Exception, body_text: Optional[str] = None) -> str:
 _RELAY_WINDOW = 1024 * 1024
 _RELAY_WINDOW_STEPS = (1024 * 1024, 512 * 1024, 256 * 1024,
                        64 * 1024, 16 * 1024)
-APP_REV = "pot-8"
+APP_REV = "pot-9"
 
 
 _grab_state: dict = {"checked": 0.0, "ready": False}
@@ -1627,6 +1627,9 @@ def _yt_pot(video_id: str) -> tuple:
     return token, vd
 
 
+_RELAY_LOOSE = False
+
+
 def _relay_grab_url(video_url: str, media: str, client: Optional[str] = None,
                     kind: str = "video", height: int = 0) -> Optional[str]:
     """Turn a pick into a /grab call: the video id plus the rung's itag."""
@@ -1640,7 +1643,9 @@ def _relay_grab_url(video_url: str, media: str, client: Optional[str] = None,
         return None
     if not itag:
         return None
-    url = f"{GN_RELAY}/grab?u={quote(vid, safe='')}&itag={quote(itag, safe='')}"
+    url = f"{GN_RELAY}/grab?u={quote(vid, safe='')}"
+    if not _RELAY_LOOSE:
+        url += f"&itag={quote(itag, safe='')}"
     token, visitor = _yt_pot(vid)
     # A token is only useful to the clients that accept one, so let the Worker
     # lead with those instead of pinning the client that minted this pick.
@@ -2245,6 +2250,30 @@ async def _yt_download(url: str, format_id: str, is_audio: bool, title: str, req
             if muxed:
                 return _yt_serve_muxed(muxed, title)
             errors.append(_yt_mux_error or "mux failed")
+
+        if errors and time.time() - started < 200:
+            # Nobody would serve the exact rung we asked for. Ask the Worker for
+            # the best stream it can actually deliver for this kind instead of
+            # failing the page outright.
+            global _RELAY_LOOSE
+            _RELAY_LOOSE = True
+            try:
+                first, gen = await _relay_prime(chosen, _refresh, url)
+                if first is None:
+                    errors.append(gen)
+                elif chosen.get("has_audio"):
+                    return await _relay_pipe(chosen, _relay_ascii(title, "mp4"), request,
+                                             "video/mp4", primed=(first, gen),
+                                             refresh=_refresh, video_url=url)
+                else:
+                    _relay_drop(gen)
+                    muxed = await loop.run_in_executor(
+                        None, _yt_mux, info, title, chosen, audio, _refresh, url)
+                    if muxed:
+                        return _yt_serve_muxed(muxed, title)
+                    errors.append(_yt_mux_error or "mux failed (loose)")
+            finally:
+                _RELAY_LOOSE = False
 
     if unavailable:
         return JSONResponse(
