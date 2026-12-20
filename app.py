@@ -1898,7 +1898,7 @@ async def download_video(
             if want_audio:
                 pick = _relay_pick(relayed, "audio") or _relay_pick(relayed, "progressive")
                 if pick:
-                    media = _relay_decode(pick_opt["format_id"])
+                    media = _relay_decode(pick["format_id"])
                     try:
                         upstream = await asyncio.get_event_loop().run_in_executor(
                             None, _relay_open, media)
@@ -1933,7 +1933,7 @@ async def download_video(
                                         filename=f"{safe_title}.mp4")
                 pick = _relay_pick(relayed, "progressive")
                 if pick:
-                    media = _relay_decode(pick_opt["format_id"])
+                    media = _relay_decode(pick["format_id"])
                     try:
                         upstream = await asyncio.get_event_loop().run_in_executor(
                             None, _relay_open, media)
@@ -2238,7 +2238,7 @@ async def yt_test(url: str = Query(""), pot: int = Query(0),
                 return {"ok": False, "error": "relay info failed"}
             idx = max(0, min(int(pick or 0), len(info["options"]) - 1))
             pick_opt = info["options"][idx]
-            media = _relay_decode(pick["format_id"])
+            media = _relay_decode(pick_opt["format_id"])
             target = f"{GN_RELAY}/stream?u={quote(media, safe='')}"
             req = urllib.request.Request(target, headers={"Range": "bytes=0-2047",
                                                           "User-Agent": "GrabNova/test"})
