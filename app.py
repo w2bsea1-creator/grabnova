@@ -1521,7 +1521,7 @@ def _relay_failure(exc: Exception) -> str:
 _RELAY_WINDOW = 10 * 1024 * 1024
 _RELAY_WINDOW_STEPS = (10 * 1024 * 1024, 2 * 1024 * 1024, 512 * 1024,
                        128 * 1024, 32 * 1024)
-APP_REV = "win-8"
+APP_REV = "win-9"
 
 
 def _relay_open(media: str, client: Optional[str] = None,
@@ -2885,6 +2885,36 @@ async def yt_test(url: str = Query(""), pot: int = Query(0),
             finally:
                 pass
         payload["relaystream"] = await asyncio.get_event_loop().run_in_executor(None, _rs)
+        payload["elapsed"] = round(time.time() - started, 2)
+        return payload
+    if src == "directfetch":
+        # Can this box reach googlevideo itself (no Cloudflare in between)?
+        def _df():
+            info = _relay_info(url)
+            if not info:
+                return {"ok": False, "error": "relay info failed"}
+            idx = max(0, min(int(pick or 0), len(info["options"]) - 1))
+            option = info["options"][idx]
+            target = _relay_decode(option["format_id"])
+            client = _relay_client_of(option["format_id"])
+            ua = _STREAM_UA
+            if client:
+                for line in ():
+                    pass
+            req = urllib.request.Request(target, headers={
+                "User-Agent": ua, "Range": rg or "bytes=0-1048575",
+                "Origin": "https://www.youtube.com", "Referer": "https://www.youtube.com/"})
+            try:
+                with urllib.request.urlopen(req, timeout=60) as resp:
+                    blob = resp.read(262144)
+                    return {"ok": True, "status": resp.status, "bytes": len(blob),
+                            "pick": option.get("quality"),
+                            "ctype": resp.headers.get("Content-Type"),
+                            "range": resp.headers.get("Content-Range")}
+            except Exception as exc:  # noqa: BLE001
+                return {"ok": False, "pick": option.get("quality"),
+                        "error": _relay_failure(exc)}
+        payload["directfetch"] = await asyncio.get_event_loop().run_in_executor(None, _df)
         payload["elapsed"] = round(time.time() - started, 2)
         return payload
     if src == "windowstream":
