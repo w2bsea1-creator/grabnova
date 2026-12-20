@@ -274,6 +274,10 @@ async function grab(request) {
   // With a PO token, the clients that actually accept one come first: their
   // stream URLs are not capped at ~1 MB the way the token-less ones are.
   const POT_CLIENTS = ["TVHTML5", "WEB_EMBEDDED_PLAYER", "MWEB", "WEB"];
+  // Only the clients above understand serviceIntegrityDimensions; handing the
+  // token to IOS/ANDROID_VR makes them answer "invalid po token" and loses the
+  // one client that does serve the first megabyte.
+  const acceptsPot = new Set(POT_CLIENTS);
   const base = pot
     ? [...CLIENTS.filter((c) => POT_CLIENTS.includes(c.name)),
        ...CLIENTS.filter((c) => !POT_CLIENTS.includes(c.name))]
@@ -287,7 +291,7 @@ async function grab(request) {
       let data;
       try {
         const visitor = client.visitor ? await visitorData() : null;
-        const res = await player(vid, client, visitor, pot);
+        const res = await player(vid, client, visitor, acceptsPot.has(client.name) ? pot : "");
         data = res.data;
       } catch (err) {
         attempts.push({ client: client.name, error: String(err && err.message ? err.message : err) });
