@@ -1,36 +1,59 @@
 /**
- * GrabNova relay - a free Cloudflare Worker that borrows Cloudflare's address
+ * GrabNova relay v3 - a free Cloudflare Worker that borrows Cloudflare's address
  * for YouTube, because Vercel's datacenter IPs are refused ("Sign in to confirm
  * you're not a bot") and nothing on the Vercel side can change that.
  *
  * Cloudflare Workers: free plan, no card, 100k requests/day.
  *
  * Routes
- *   GET /info?u=<youtube url>    -> JSON { ok, title, thumbnail, duration, formats[] }
- *   GET /stream?u=<url>[&name=]  -> bytes proxied with Range passthrough
- *   GET /health                  -> { ok: true }
+ *   GET /health
+ *   GET /info?u=<youtube url>[&client=NAME][&debug=1]
+ *   GET /stream?u=<media url>[&c=CLIENT][&name=]
  *
- * The googlevideo stream URLs YouTube hands out are bound to the address that
- * asked for them, so the same Worker must also serve the bytes - that is what
- * /stream is for.
+ * Two things make this work:
+ *   1. a ladder of innertube clients - YouTube refuses some clients from
+ *      datacenter IPs and accepts others (IOS / ANDROID_VR usually pass)
+ *   2. googlevideo URLs only answer the client that minted them, so every
+ *      format id carries its client and /stream replays the same identity
  */
 
-const UA =
-  "com.google.android.apps.youtube.vr.oculus/1.65.10 (Linux; U; Android 12; en_US) gzip";
-
-const CLIENT = {
-  clientName: "ANDROID_VR",
-  clientVersion: "1.65.10",
-  androidSdkVersion: 32,
-  osName: "Android",
-  osVersion: "12",
-  deviceMake: "Oculus",
-  deviceModel: "Quest 3",
-  userAgent: UA,
-  hl: "en",
-  gl: "US",
-  utcOffsetMinutes: 0,
-};
+const CLIENTS = [
+  {
+    name: "TVHTML5_SIMPLY_EMBEDDED_PLAYER", ver: "2.0", id: "85", embed: true,
+    ua: "Mozilla/5.0 (PlayStation; PlayStation 4/12.00) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/16.0 Safari/605.1.15",
+    extra: { clientScreen: "EMBED" },
+  },
+  {
+    name: "WEB_EMBEDDED_PLAYER", ver: "1.20250310.01.00", id: "56", embed: true,
+    ua: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+    extra: { clientScreen: "EMBED" },
+  },
+  {
+    name: "ANDROID_VR", ver: "1.65.10", id: "28",
+    ua: "com.google.android.apps.youtube.vr.oculus/1.65.10 (Linux; U; Android 12; en_US) gzip",
+    extra: { androidSdkVersion: 32, osName: "Android", osVersion: "12", deviceMake: "Oculus", deviceModel: "Quest 3" },
+  },
+  {
+    name: "IOS", ver: "20.10.4", id: "5",
+    ua: "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)",
+    extra: { deviceMake: "Apple", deviceModel: "iPhone16,2", osName: "iPhone", osVersion: "18.3.2.22D82" },
+  },
+  {
+    name: "MWEB", ver: "2.20250310.01.00", id: "2",
+    ua: "Mozilla/5.0 (iPhone; CPU iPhone OS 17_7 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1,gzip(gfe)",
+    extra: {},
+  },
+  {
+    name: "WEB", ver: "2.20250310.01.00", id: "1",
+    ua: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+    extra: {}, visitor: true,
+  },
+  {
+    name: "TVHTML5", ver: "7.20250312.16.00", id: "7",
+    ua: "Mozilla/5.0 (ChromiumStylePlatform) Cobalt/25.lts.1.0-grabnova (unlike Gecko) v8/8.8.278 JavaScript/1.0",
+    extra: { clientScreen: "TV" },
+  },
+];
 
 const CORS = {
   "access-control-allow-origin": "*",
@@ -60,78 +83,86 @@ function videoId(input) {
   return null;
 }
 
-async function player(vid) {
+async function visitorData() {
+  try {
+    const res = await fetch("https://www.youtube.com/sw.js_data", {
+      headers: { "user-agent": CLIENTS[2].ua },
+    });
+    const text = await res.text();
+    const body = JSON.parse(text.replace(/^\)\]\}'/, ""));
+    return body?.[0]?.[2]?.[0]?.[13] || null;
+  } catch (_) {
+    return null;
+  }
+}
+
+async function player(vid, client, visitor) {
+  const context = {
+    client: {
+      clientName: client.name,
+      clientVersion: client.ver,
+      hl: "en",
+      gl: "US",
+      utcOffsetMinutes: 0,
+      userAgent: client.ua,
+      ...client.extra,
+    },
+  };
+  if (client.embed) context.thirdParty = { embedUrl: "https://www.youtube.com/" };
+  if (visitor) context.client.visitorData = visitor;
+
   const res = await fetch(
-    "https://www.youtube.com/youtubei/v1/player?key=AIzaSyA8eiZmM1FaDVjRy-df2KTyQ_vz_yYM39w",
+    "https://www.youtube.com/youtubei/v1/player?key=AIzaSyA8eiZmM1FaDVjRy-df2KTyQ_vz_yYM39w&prettyPrint=false",
     {
       method: "POST",
       headers: {
         "content-type": "application/json",
-        "user-agent": UA,
-        "x-youtube-client-name": "28",
-        "x-youtube-client-version": "1.65.10",
+        "user-agent": client.ua,
+        "x-youtube-client-name": client.id,
+        "x-youtube-client-version": client.ver,
         origin: "https://www.youtube.com",
+        "accept-language": "en-US,en;q=0.9",
       },
-      body: JSON.stringify({
-        context: { client: CLIENT },
-        videoId: vid,
-        contentCheckOk: true,
-        racyCheckOk: true,
-      }),
+      body: JSON.stringify({ context, videoId: vid, contentCheckOk: true, racyCheckOk: true }),
     }
   );
-  return res.json();
+  return { status: res.status, data: await res.json() };
 }
 
 function label(f) {
-  const size = f.contentLength
-    ? `${(Number(f.contentLength) / 1048576).toFixed(1)} MB`
-    : "";
-  const kind = f.qualityLabel || (f.audioQuality ? "audio" : f.quality || "");
-  return [kind, f.mimeType?.split(";")[0]?.split("/")[1], size]
-    .filter(Boolean)
-    .join(" · ");
+  const size = f.contentLength ? `${(Number(f.contentLength) / 1048576).toFixed(1)} MB` : "";
+  return [f.qualityLabel || (f.audioQuality ? "audio" : f.quality || ""),
+    f.mimeType?.split(";")[0]?.split("/")[1], size].filter(Boolean).join(" · ");
 }
 
-function collect(formats, playability) {
+function encodeId(clientName, url) {
+  return "relay:" + btoa(`${clientName}|${url}`)
+    .replace(/=+$/, "").replace(/\+/g, "-").replace(/\//g, "_");
+}
+
+function collect(sd, clientName) {
+  if (!sd) return [];
   const out = [];
   const push = (f, withAudio) => {
     if (!f || !f.url) return;
     out.push({
-      format_id: "relay:" + btoa(f.url).replace(/=+$/, "").replace(/\+/g, "-").replace(/\//g, "_"),
-      url: f.url,
+      // googlevideo only answers the client that minted the URL
+      format_id: encodeId(clientName, f.url),
+      itag: f.itag,
       label: label(f),
-      ext: f.mimeType?.includes("mp4")
-        ? "mp4"
-        : f.mimeType?.includes("webm")
-        ? "webm"
-        : f.mimeType?.includes("mpeg")
-        ? "mp3"
-        : "bin",
+      ext: f.mimeType?.includes("mp4") ? "mp4" : f.mimeType?.includes("webm") ? "webm"
+        : f.mimeType?.includes("mpeg") ? "mp3" : "bin",
       height: f.height || 0,
       has_audio: withAudio,
       filesize: f.contentLength ? Number(f.contentLength) : null,
-      mime: f.mimeType || "",
     });
   };
-
-  const adaptive = playability?.adaptiveFormats || [];
-  const progressive = (playability?.formats || []).filter((f) => f.url);
-
-  // Progressive (video + audio in one file) first - smallest surprise for users.
-  progressive.forEach((f) => push(f, true));
-  // Then the best video-only rungs, then audio-only.
-  adaptive
-    .filter((f) => f.mimeType?.startsWith("video/"))
-    .sort((a, b) => (b.height || 0) - (a.height || 0))
-    .slice(0, 12)
-    .forEach((f) => push(f, false));
-  adaptive
-    .filter((f) => f.mimeType?.startsWith("audio/"))
+  (sd.formats || []).filter((f) => f.url).forEach((f) => push(f, true));
+  (sd.adaptiveFormats || []).filter((f) => f.mimeType?.startsWith("video/"))
+    .sort((a, b) => (b.height || 0) - (a.height || 0)).slice(0, 12).forEach((f) => push(f, false));
+  (sd.adaptiveFormats || []).filter((f) => f.mimeType?.startsWith("audio/"))
     .filter((f) => f.mimeType?.includes("mp4") || f.mimeType?.includes("mpeg"))
-    .slice(0, 2)
-    .forEach((f) => push(f, true));
-
+    .slice(0, 2).forEach((f) => push(f, true));
   const seen = new Set();
   return out.filter((f) => (seen.has(f.format_id) ? false : seen.add(f.format_id)));
 }
@@ -141,31 +172,40 @@ async function info(request) {
   const vid = videoId(u.searchParams.get("u") || "");
   if (!vid) return json({ ok: false, error: "no youtube video id in ?u=" }, 400);
 
-  const data = await player(vid);
-  const status = data?.playabilityStatus?.status;
-  if (status !== "OK") {
-    return json({
-      ok: false,
-      error: `${status}: ${data?.playabilityStatus?.reason || "unknown"}`,
-      bot_check: status === "LOGIN_REQUIRED",
-    });
+  const only = (u.searchParams.get("client") || "").toUpperCase();
+  const debug = u.searchParams.get("debug") === "1";
+  const visitor = await visitorData();
+  const attempts = [];
+
+  for (const client of CLIENTS) {
+    if (only && client.name !== only) continue;
+    try {
+      const { status, data } = await player(vid, client, client.visitor ? visitor : null);
+      const ps = data?.playabilityStatus || {};
+      const formats = collect(data?.streamingData, client.name);
+      attempts.push({ client: client.name, http: status, playability: ps.status, reason: ps.reason || "", formats: formats.length });
+      if (ps.status === "OK" && formats.length) {
+        const d = data.videoDetails || {};
+        return json({
+          ok: true, client: client.name, id: vid,
+          title: d.title || "video", uploader: d.author || "",
+          duration: Number(d.lengthSeconds || 0),
+          thumbnail: d.thumbnail?.thumbnails?.slice(-1)?.[0]?.url || `https://i.ytimg.com/vi/${vid}/hqdefault.jpg`,
+          formats,
+          ...(debug ? { attempts } : {}),
+        });
+      }
+    } catch (err) {
+      attempts.push({ client: client.name, error: String(err && err.message ? err.message : err) });
+    }
   }
 
-  const details = data.videoDetails || {};
-  const formats = collect(data.streamingData, data.streamingData);
-  if (!formats.length) return json({ ok: false, error: "no formats returned" });
-
   return json({
-    ok: true,
-    id: vid,
-    title: details.title || "video",
-    uploader: details.author || "",
-    duration: Number(details.lengthSeconds || 0),
-    thumbnail:
-      details.thumbnail?.thumbnails?.slice(-1)?.[0]?.url ||
-      `https://i.ytimg.com/vi/${vid}/hqdefault.jpg`,
-    formats,
-  });
+    ok: false,
+    error: "no client accepted this video",
+    attempts,
+    visitor: visitor ? "got" : "none",
+  }, 200);
 }
 
 async function stream(request) {
@@ -173,15 +213,26 @@ async function stream(request) {
   const target = u.searchParams.get("u");
   if (!target) return new Response("missing ?u=", { status: 400, headers: CORS });
 
-  const headers = new Headers({ "user-agent": UA, referer: "https://www.youtube.com/" });
+  // Replay the identity that minted this URL, otherwise googlevideo answers 403.
+  const wantClient = (u.searchParams.get("c") || "").toUpperCase();
+  const client = CLIENTS.find((c) => c.name === wantClient) || CLIENTS[2];
+
+  const headers = new Headers({
+    "user-agent": client.ua,
+    "x-youtube-client-name": client.id,
+    "x-youtube-client-version": client.ver,
+    origin: "https://www.youtube.com",
+    referer: "https://www.youtube.com/",
+    "accept-language": "en-US,en;q=0.9",
+  });
   const range = request.headers.get("range");
   if (range) headers.set("range", range);
 
   const upstream = await fetch(target, { headers, redirect: "follow" });
   const out = new Headers(CORS);
-  for (const key of ["content-type", "content-length", "content-range", "accept-ranges"]) {
-    const value = upstream.headers.get(key);
-    if (value) out.set(key, value);
+  for (const k of ["content-type", "content-length", "content-range", "accept-ranges"]) {
+    const v = upstream.headers.get(k);
+    if (v) out.set(k, v);
   }
   const name = u.searchParams.get("name");
   if (name) out.set("content-disposition", `attachment; filename="${name}"`);
@@ -196,7 +247,7 @@ export default {
       if (pathname === "/health") return json({ ok: true });
       if (pathname === "/info") return await info(request);
       if (pathname === "/stream") return await stream(request);
-      return json({ ok: false, error: "use /info?u= or /stream?u=" , routes: ["/health", "/info", "/stream"] }, 404);
+      return json({ ok: false, error: "use /info?u= or /stream?u=", routes: ["/health", "/info", "/stream"] }, 404);
     } catch (err) {
       return json({ ok: false, error: String(err && err.message ? err.message : err) }, 500);
     }

@@ -1404,15 +1404,27 @@ def _relay_enabled() -> bool:
     return bool(GN_RELAY)
 
 
-def _relay_decode(format_id: str) -> Optional[str]:
-    """relay:<base64url(media url)> -> media url"""
+def _relay_payload(format_id: str) -> tuple:
+    """relay:<base64url(client|media url)> -> (client, media url)."""
     import base64
     raw = str(format_id).split(":", 1)[-1]
     pad = "=" * (-len(raw) % 4)
     try:
-        return base64.urlsafe_b64decode(raw + pad).decode("utf-8")
+        text = base64.urlsafe_b64decode(raw + pad).decode("utf-8")
     except Exception:  # noqa: BLE001
-        return None
+        return (None, None)
+    if "|" in text:
+        client, media = text.split("|", 1)
+        return (client, media)
+    return (None, text)
+
+
+def _relay_decode(format_id: str) -> Optional[str]:
+    return _relay_payload(format_id)[1]
+
+
+def _relay_client_of(format_id: str) -> Optional[str]:
+    return _relay_payload(format_id)[0]
 
 
 def _relay_info(url: str) -> Optional[dict]:
@@ -1465,12 +1477,15 @@ def _relay_info(url: str) -> Optional[dict]:
     }
 
 
-def _relay_stream_url(media: str) -> str:
-    return f"{GN_RELAY}/stream?u={quote(media, safe='')}"
+def _relay_stream_url(media: str, client: Optional[str] = None) -> str:
+    url = f"{GN_RELAY}/stream?u={quote(media, safe='')}"
+    if client:
+        url += f"&c={quote(client, safe='')}"
+    return url
 
 
-def _relay_open(media: str):
-    req = urllib.request.Request(_relay_stream_url(media), headers={
+def _relay_open(media: str, client: Optional[str] = None):
+    req = urllib.request.Request(_relay_stream_url(media, client), headers={
         "User-Agent": "GrabNova/1.0",
     })
     return urllib.request.urlopen(req, timeout=120)
@@ -1519,7 +1534,7 @@ def _relay_muxed_file(info: dict, safe_title: str) -> Optional[Path]:
     try:
         for target, opt in ((vpath, video), (apath, audio)):
             media = _relay_decode(opt["format_id"])
-            with _relay_open(media) as resp, open(target, "wb") as fh:
+            with _relay_open(media, _relay_client_of(opt["format_id"])) as resp, open(target, "wb") as fh:
                 shutil.copyfileobj(resp, fh, 262144)
         cmd = [ffmpeg, "-y", "-loglevel", "error", "-i", str(vpath), "-i", str(apath),
                "-c", "copy", "-movflags", "+faststart", str(out)]
@@ -1857,7 +1872,8 @@ async def download_video(
 
         def _relay_stream():
             name = f"{safe_title}.{ext}"
-            target = f"{GN_RELAY}/stream?u={quote(media, safe='')}&name={quote(name, safe='')}"
+            target = _relay_stream_url(media, _relay_client_of(format_id))
+            target += f"&name={quote(name, safe='')}"
             req = urllib.request.Request(target, headers={
                 "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
                               "(KHTML, like Gecko) Chrome/131.0 Safari/537.36",
@@ -1901,7 +1917,7 @@ async def download_video(
                     media = _relay_decode(pick["format_id"])
                     try:
                         upstream = await asyncio.get_event_loop().run_in_executor(
-                            None, _relay_open, media)
+                            None, _relay_open, media, _relay_client_of(pick["format_id"]))
                     except Exception as exc:  # noqa: BLE001
                         _log(f"relay: audio open failed: {exc}")
                         upstream = None
@@ -1936,7 +1952,7 @@ async def download_video(
                     media = _relay_decode(pick["format_id"])
                     try:
                         upstream = await asyncio.get_event_loop().run_in_executor(
-                            None, _relay_open, media)
+                            None, _relay_open, media, _relay_client_of(pick["format_id"]))
                     except Exception as exc:  # noqa: BLE001
                         _log(f"relay: progressive open failed: {exc}")
                         upstream = None
@@ -2239,7 +2255,7 @@ async def yt_test(url: str = Query(""), pot: int = Query(0),
             idx = max(0, min(int(pick or 0), len(info["options"]) - 1))
             pick_opt = info["options"][idx]
             media = _relay_decode(pick_opt["format_id"])
-            target = f"{GN_RELAY}/stream?u={quote(media, safe='')}"
+            target = _relay_stream_url(media, _relay_client_of(pick_opt["format_id"]))
             req = urllib.request.Request(target, headers={"Range": "bytes=0-2047",
                                                           "User-Agent": "GrabNova/test"})
             try:
