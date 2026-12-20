@@ -1428,13 +1428,19 @@ def _relay_info(url: str) -> Optional[dict]:
         _log(f"relay: {data.get('error') if isinstance(data, dict) else 'no data'}")
         return None
 
+    raw = list(data.get("formats") or [])
+    # Video+audio first, then the tallest video-only rungs, audio-only last.
+    raw.sort(key=lambda f: (0 if f.get("has_audio") and f.get("height") else
+                            1 if f.get("height") else 2,
+                            -(f.get("height") or 0)))
     options = []
-    for f in data.get("formats") or []:
+    for f in raw:
+        ext = f.get("ext") or "mp4"
         options.append({
             "format_id": f.get("format_id"),
             "height": f.get("height") or 0,
             "quality": f.get("label") or f.get("format_id"),
-            "ext": f.get("ext") or "mp4",
+            "ext": ext,
             "has_audio": bool(f.get("has_audio")),
             "filesize": f.get("filesize"),
         })
@@ -1766,7 +1772,8 @@ async def download_video(
         media = _relay_decode(format_id)
         if not media:
             return JSONResponse({"success": False, "error": "Bad relay format id."}, status_code=400)
-        ext = "mp3" if is_audio else "mp4"
+        # relay streams audio-only picks as m4a/webm already; don't pretend it's mp3
+        ext = "m4a" if is_audio else "mp4"
 
         def _relay_stream():
             name = f"{safe_title}.{ext}"
@@ -2058,6 +2065,33 @@ async def yt_test(url: str = Query(""), pot: int = Query(0),
                     pass
             return result
         payload["proxycheck"] = await asyncio.get_event_loop().run_in_executor(None, _check)
+        payload["elapsed"] = round(time.time() - started, 2)
+        return payload
+    if src == "relay":
+        def _r():
+            info = _relay_info(url)
+            if not info:
+                return {"ok": False, "relay": GN_RELAY or None}
+            return {"ok": True, "title": info["title"], "options": info["options"][:6],
+                    "options_count": len(info["options"])}
+        payload["relay"] = await asyncio.get_event_loop().run_in_executor(None, _r)
+        payload["elapsed"] = round(time.time() - started, 2)
+        return payload
+    if src == "relaystream":
+        def _rs():
+            info = _relay_info(url)
+            if not info:
+                return {"ok": False, "error": "relay info failed"}
+            media = _relay_decode(info["options"][0]["format_id"])
+            target = f"{GN_RELAY}/stream?u={quote(media, safe='')}"
+            req = urllib.request.Request(target, headers={"Range": "bytes=0-2047",
+                                                          "User-Agent": "GrabNova/test"})
+            with urllib.request.urlopen(req, timeout=60) as resp:
+                blob = resp.read(2048)
+                return {"ok": bool(blob), "status": resp.status, "bytes": len(blob),
+                        "ctype": resp.headers.get("Content-Type"),
+                        "range": resp.headers.get("Content-Range")}
+        payload["relaystream"] = await asyncio.get_event_loop().run_in_executor(None, _rs)
         payload["elapsed"] = round(time.time() - started, 2)
         return payload
     if src == "proxy":
