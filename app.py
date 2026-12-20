@@ -1611,6 +1611,46 @@ def _disposition(filename: str) -> str:
             f"filename*=UTF-8''{quote(filename, safe='')}")
 
 
+def _probe_media(path: Path) -> dict:
+    """What is actually inside the produced file: container streams + duration."""
+    ff = get_ffmpeg_location()
+    if not ff:
+        return {"error": "no ffmpeg"}
+    try:
+        proc = subprocess.run([ff, "-hide_banner", "-i", str(path)],
+                              capture_output=True, text=True, timeout=60)
+        text = proc.stderr or ""
+    except Exception as exc:  # noqa: BLE001
+        return {"error": f"{type(exc).__name__}: {exc}"}
+    streams = re.findall(r"Stream #0:\d+.*?: (Video|Audio): ([A-Za-z0-9_]+)", text)
+    duration = re.search(r"Duration: (\d+:\d+:\d+\.\d+)", text)
+    try:
+        size_mb = round(path.stat().st_size / 1048576.0, 2)
+    except OSError:
+        size_mb = None
+    return {"streams": [f"{kind.lower()}:{codec}" for kind, codec in streams],
+            "duration": duration.group(1) if duration else None,
+            "size_mb": size_mb,
+            "suffix": path.suffix}
+
+
+def _sink_body(chunks, fh, budget: Optional[int]) -> tuple:
+    """Write chunks to fh until `budget` bytes (None = everything); return (total, head)."""
+    total, head = 0, b""
+    while budget is None or total < budget:
+        try:
+            chunk = next(chunks)
+        except StopIteration:
+            break
+        if isinstance(chunk, str):
+            chunk = chunk.encode("utf-8", "replace")
+        if not head:
+            head = chunk[:2048]
+        fh.write(chunk)
+        total += len(chunk)
+    return total, head
+
+
 def _yt_info(url: str) -> Optional[dict]:
     """Relay formats for a YouTube URL, cached briefly (Worker calls are slowish)."""
     key = _youtube_id(url) or url
@@ -1653,20 +1693,33 @@ def _yt_options(info: dict) -> list:
         if height not in by_height or better or smaller:
             by_height[height] = f
 
+    # Name every rung after the container the user will actually receive:
+    # H.264 -> .mp4, VP9/AV1 -> .mkv (VP9 + AAC is not legal inside mp4).
+    def _tag(ext: Optional[str]) -> str:
+        return "MP4" if (ext or "mp4") == "mp4" else "MKV"
+
     options = []
     if by_height:
         top = max(by_height)
+        best = _yt_best_mp4(info, _relay_pick(info, "audio")) or by_height[top]
+        best_tag = _tag(best.get("ext"))
         options.append({
-            "quality": f"MP4 Best · {top}p" + ("" if not by_height[top].get("has_audio") else " (with sound)"),
-            "size": _size_str(by_height[top].get("filesize")),
+            "quality": f"{best_tag} Best · {best.get('height') or top}p"
+                       + (" (with sound)" if best.get("has_audio") else ""),
+            "size": _size_str((best.get("filesize") or 0)),  # grown at mux time
             "format_id": "best",
             "is_audio": False,
         })
+        seen_labels = set()
         for height in sorted(by_height, reverse=True):
             f = by_height[height]
             muxed = "" if (f.get("has_audio") or not f.get("height")) else " + sound"
+            label = f"{_tag(f.get('ext'))} {height}p{muxed}"
+            if label in seen_labels:
+                continue
+            seen_labels.add(label)
             options.append({
-                "quality": f"MP4 {height}p{muxed}",
+                "quality": label,
                 "size": _size_str(f.get("filesize")),
                 "format_id": f.get("format_id"),
                 "is_audio": False,
@@ -1674,8 +1727,9 @@ def _yt_options(info: dict) -> list:
 
     audio = _relay_pick(info, "audio")
     if audio:
+        ext = "mp3" if (audio.get("ext") == "mp3") else "m4a"
         options.append({
-            "quality": "MP3 / M4A Audio (best)",
+            "quality": f"{ext.upper()} Audio · best",
             "size": _size_str(audio.get("filesize")),
             "format_id": audio.get("format_id"),
             "is_audio": True,
@@ -1754,6 +1808,16 @@ def _yt_mux(info: dict, title: str, video: dict, audio: Optional[dict]) -> Optio
     return path
 
 
+def _yt_serve_muxed(path: Path, title: str) -> FileResponse:
+    """Serve a muxed file with a name + media type that match its container."""
+    suffix = (path.suffix.lstrip(".") or "mp4").lower()
+    ctype = {"mp4": "video/mp4", "mkv": "video/x-matroska",
+             "webm": "video/webm"}.get(suffix, "application/octet-stream")
+    name = _relay_ascii(title, suffix)
+    return FileResponse(str(path), media_type=ctype, filename=name,
+                        headers={"Content-Disposition": _disposition(name)})
+
+
 async def _yt_download(url: str, format_id: str, is_audio: bool, title: str, request):
     """One entry point for every YouTube download the page can ask for."""
     loop = asyncio.get_event_loop()
@@ -1775,8 +1839,9 @@ async def _yt_download(url: str, format_id: str, is_audio: bool, title: str, req
         if not pick:
             return JSONResponse({"success": False, "error": "No audio track available."},
                                 status_code=502)
-        name = _relay_ascii(title, "m4a")
-        return await _relay_pipe(pick, name, request, "audio/mp4")
+        if (pick.get("ext") or "") == "mp3":
+            return await _relay_pipe(pick, _relay_ascii(title, "mp3"), request, "audio/mpeg")
+        return await _relay_pipe(pick, _relay_ascii(title, "m4a"), request, "audio/mp4")
 
     chosen = None
     if str(format_id) not in ("", "best", "None"):
@@ -1796,11 +1861,17 @@ async def _yt_download(url: str, format_id: str, is_audio: bool, title: str, req
     # Video-only -> mux with the audio track so the file is never silent.
     muxed = await loop.run_in_executor(None, _yt_mux, info, title, chosen, audio)
     if muxed:
-        suffix = muxed.suffix.lstrip(".") or "mp4"
-        ctype = "video/mp4" if suffix == "mp4" else "video/x-matroska"
-        return FileResponse(str(muxed), media_type=ctype,
-                            filename=_relay_ascii(title, suffix),
-                            headers={"Content-Disposition": _disposition(_relay_ascii(title, suffix))})
+        return _yt_serve_muxed(muxed, title)
+
+    # The tall rung was too heavy to fetch twice: step down to the biggest mp4
+    # that still fits with audio, so the user gets a real file, not a silent one.
+    fallback = _yt_best_mp4(info, audio)
+    if fallback and fallback.get("format_id") != chosen.get("format_id"):
+        if fallback.get("has_audio") and fallback.get("height"):
+            return await _relay_pipe(fallback, _relay_ascii(title, "mp4"), request, "video/mp4")
+        muxed = await loop.run_in_executor(None, _yt_mux, info, title, fallback, audio)
+        if muxed:
+            return _yt_serve_muxed(muxed, title)
 
     # Muxing impossible (too big / no ffmpeg) -> send the video-only stream, named honestly.
     ext = chosen.get("ext") or "mp4"
@@ -2470,7 +2541,7 @@ async def yt_test(url: str = Query(""), pot: int = Query(0),
                   verbose: int = Query(0), nocookies: int = Query(0),
                   client: str = Query(""), warp: str = Query(""), src: str = Query(""),
                   fmt: str = Query(""), audio: int = Query(0),
-                  pick: int = Query(0)):
+                  full: int = Query(0), pick: int = Query(0)):
     """Public, read-only smoke test: does this deployment still hit the bot check?
 
     Example: /api/yt-test?url=https://www.youtube.com/shorts/UfmcxX3R9Q0
@@ -2591,28 +2662,76 @@ async def yt_test(url: str = Query(""), pot: int = Query(0),
             return resp
         opts_fmt = fmt or "best"
         opts_audio = audio
+        payload["request"] = {"fmt": opts_fmt, "audio": bool(opts_audio), "full": bool(full)}
         resp = await asyncio.get_event_loop().run_in_executor(None, _run)
         if isinstance(resp, JSONResponse):
             payload["dl"] = {"ok": False, "status": resp.status_code,
                              "body": resp.body.decode("utf-8", "replace")[:300]}
         else:
             body = b""
+            budget = None if full else 2048
+            blob: Optional[Path] = None
+            drained = 0
             try:
                 if hasattr(resp, "path"):
-                    with open(resp.path, "rb") as fh:
-                        body = fh.read(2048)
+                    blob = Path(str(resp.path))
+                    with open(blob, "rb") as fh:
+                        body = fh.read(budget or 2048)
+                    if full:
+                        body = body or b"\0"
                 else:
-                    async for chunk in resp.body_iterator:
-                        body += chunk if isinstance(chunk, bytes) else chunk.encode()
-                        if len(body) >= 1024:
-                            break
+                    it = getattr(resp, "body_iterator", None)
+                    if it is None:
+                        raise RuntimeError("response has no body to read")
+                    work = Path(tempfile.mkdtemp(prefix="gndl-"))
+                    blob = work / "body.bin"
+                    with open(blob, "wb") as fh:
+                        if hasattr(it, "__anext__"):
+                            while budget is None or drained < budget:
+                                try:
+                                    chunk = await it.__anext__()
+                                except StopAsyncIteration:
+                                    break
+                                if isinstance(chunk, str):
+                                    chunk = chunk.encode("utf-8", "replace")
+                                if not body:
+                                    body = chunk[:2048]
+                                fh.write(chunk)
+                                drained += len(chunk)
+                        else:
+                            drained, head = await asyncio.get_event_loop().run_in_executor(
+                                None, _sink_body, it, fh, budget)
+                            body = body or head
             except Exception as exc:  # noqa: BLE001
-                payload["dl_error"] = f"{type(exc).__name__}: {exc}"
+                payload["dl_error"] = f"{type(exc).__name__}: {str(exc)[:200]}"
             headers = {k: v for k, v in dict(resp.headers).items()
                        if k.lower() in ("content-type", "content-disposition", "content-range")}
             payload["dl"] = {"ok": bool(body), "status": getattr(resp, "status_code", 200),
                              "bytes": len(body), "headers": headers,
                              "head": body[:8].hex()}
+            if full:
+                payload["dl"]["bytes"] = drained or len(body)
+            if full and blob and blob.exists():
+                payload["dl"]["file"] = _probe_media(blob)
+                if hasattr(resp, "path"):
+                    payload["dl"]["served_from"] = "mux-cache-file"
+            if blob and not hasattr(resp, "path"):
+                try:
+                    shutil.rmtree(blob.parent, ignore_errors=True)
+                except Exception:  # noqa: BLE001
+                    pass
+        payload["ok"] = bool((payload.get("dl") or {}).get("ok"))
+        payload["elapsed"] = round(time.time() - started, 2)
+        return payload
+    if src == "extract":
+        # The exact list the page's dropdown gets, without needing a POST.
+        def _ex():
+            info = _yt_info(url)
+            if not info:
+                return {"ok": False, "reason": _relay_reason or "relay failed"}
+            return {"ok": True, "payload": _yt_payload(url, info)}
+        payload["extract"] = await asyncio.get_event_loop().run_in_executor(None, _ex)
+        payload["ok"] = bool((payload.get("extract") or {}).get("ok"))
         payload["elapsed"] = round(time.time() - started, 2)
         return payload
     if src == "relayresolve":
