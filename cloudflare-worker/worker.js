@@ -9,7 +9,8 @@
  *   GET /health
  *   GET /info?u=<youtube url>[&client=NAME][&debug=1]
  *   GET /stream?u=<media url>[&c=CLIENT][&name=]
- *   GET /grab?u=<youtube url or id>&itag=<n>[&c=CLIENT][&name=]  <- preferred
+ *   GET /vd                       - the visitor id this Worker plays as
+ *   GET /grab?u=<youtube url or id>&itag=<n>[&c=CLIENT][&pot=][&vd=][&name=]
  *
  * Two things make this work:
  *   1. a ladder of innertube clients - YouTube refuses some clients from
@@ -56,7 +57,7 @@ const CLIENTS = [
   },
 ];
 
-const VERSION = "8";
+const VERSION = "9";
 
 const CORS = {
   "access-control-allow-origin": "*",
@@ -137,6 +138,22 @@ async function player(vid, client, visitor, pot) {
   return { status: res.status, data: await res.json() };
 }
 
+/**
+ * A token belongs in two places: serviceIntegrityDimensions of the player
+ * request, and a `pot` parameter on the googlevideo URL itself. Without the
+ * second one the media server answers the first ~1 MB and then 403.
+ */
+function withPot(url, pot) {
+  if (!pot) return url;
+  try {
+    const u = new URL(url);
+    if (!u.searchParams.get("pot")) u.searchParams.set("pot", pot);
+    return u.toString();
+  } catch (_) {
+    return url;
+  }
+}
+
 function label(f) {
   const size = f.contentLength ? `${(Number(f.contentLength) / 1048576).toFixed(1)} MB` : "";
   return [f.qualityLabel || (f.audioQuality ? "audio" : f.quality || ""),
@@ -173,6 +190,11 @@ function collect(sd, clientName) {
     .slice(0, 2).forEach((f) => push(f, true));
   const seen = new Set();
   return out.filter((f) => (seen.has(f.format_id) ? false : seen.add(f.format_id)));
+}
+
+async function visitor(request) {
+  const vd = await visitorData();
+  return json({ ok: !!vd, visitor: vd || "", version: VERSION });
 }
 
 async function info(request) {
@@ -268,12 +290,13 @@ async function grab(request) {
   const wantClient = (u.searchParams.get("c") || "").toUpperCase();
   const name = u.searchParams.get("name") || "";
   const pot = u.searchParams.get("pot") || "";
+  const vd = u.searchParams.get("vd") || "";
   const range = request.headers.get("range");
   const attempts = [];
 
   // With a PO token, the clients that actually accept one come first: their
   // stream URLs are not capped at ~1 MB the way the token-less ones are.
-  const POT_CLIENTS = ["TVHTML5", "WEB_EMBEDDED_PLAYER", "MWEB", "WEB"];
+  const POT_CLIENTS = ["TVHTML5", "MWEB", "WEB", "WEB_EMBEDDED_PLAYER"];
   // Only the clients above understand serviceIntegrityDimensions; handing the
   // token to IOS/ANDROID_VR makes them answer "invalid po token" and loses the
   // one client that does serve the first megabyte.
@@ -290,7 +313,7 @@ async function grab(request) {
     for (const client of order) {
       let data;
       try {
-        const visitor = client.visitor ? await visitorData() : null;
+        const visitor = vd && pot ? vd : (client.visitor ? await visitorData() : null);
         const res = await player(vid, client, visitor, acceptsPot.has(client.name) ? pot : "");
         data = res.data;
       } catch (err) {
@@ -342,9 +365,10 @@ async function grab(request) {
       });
       if (range) headers.set("range", range);
 
+      const media = acceptsPot.has(client.name) ? withPot(pick.url, pot) : pick.url;
       let upstream;
       try {
-        upstream = await fetch(pick.url, { headers, redirect: "follow" });
+        upstream = await fetch(media, { headers, redirect: "follow" });
       } catch (err) {
         attempts.push({ client: client.name, itag: pick.itag, error: String(err && err.message ? err.message : err) });
         continue;
@@ -366,7 +390,8 @@ async function grab(request) {
     }
   }
 
-  return json({ ok: false, error: "no stream served", pot: pot ? "yes" : "no", attempts }, 502);
+  return json({ ok: false, error: "no stream served", pot: pot ? "yes" : "no",
+                vd: vd ? "yes" : "no", attempts }, 502);
 }
 
 export default {
@@ -375,12 +400,13 @@ export default {
     const { pathname } = new URL(request.url);
     try {
       if (pathname === "/health")
-        return json({ ok: true, version: VERSION, routes: ["/health", "/info", "/stream", "/grab"] });
+        return json({ ok: true, version: VERSION, routes: ["/health", "/vd", "/info", "/stream", "/grab"] });
+      if (pathname === "/vd") return await visitor(request);
       if (pathname === "/info") return await info(request);
       if (pathname === "/stream") return await stream(request);
       if (pathname === "/grab") return await grab(request);
       return json({ ok: false, error: "use /info?u=, /stream?u= or /grab?u=",
-                    version: VERSION, routes: ["/health", "/info", "/stream", "/grab"] }, 404);
+                    version: VERSION, routes: ["/health", "/vd", "/info", "/stream", "/grab"] }, 404);
     } catch (err) {
       return json({ ok: false, error: String(err && err.message ? err.message : err) }, 500);
     }
