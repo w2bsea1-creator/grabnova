@@ -9,6 +9,7 @@
  *   GET /health
  *   GET /info?u=<youtube url>[&client=NAME][&debug=1]
  *   GET /stream?u=<media url>[&c=CLIENT][&name=]
+ *   GET /grab?u=<youtube url or id>&itag=<n>[&c=CLIENT][&name=]  <- preferred
  *
  * Two things make this work:
  *   1. a ladder of innertube clients - YouTube refuses some clients from
@@ -54,6 +55,8 @@ const CLIENTS = [
     extra: { clientScreen: "TV" },
   },
 ];
+
+const VERSION = "6";
 
 const CORS = {
   "access-control-allow-origin": "*",
@@ -239,15 +242,118 @@ async function stream(request) {
   return new Response(upstream.body, { status: upstream.status, headers: out });
 }
 
+
+/**
+ * /grab mints the stream and pulls it in the SAME invocation.
+ *
+ * A googlevideo URL only answers from the address that minted it, and a Worker's
+ * egress address can differ between two separate requests (that is why /info +
+ * /stream intermittently answers 403 half way through a file). Minting and
+ * fetching back to back keeps them together, and every refusal just means "mint
+ * again and retry".
+ */
+async function grab(request) {
+  const u = new URL(request.url);
+  const vid = videoId(u.searchParams.get("u") || "");
+  if (!vid) return json({ ok: false, error: "no youtube video id in ?u=" }, 400);
+
+  const wantItag = Number(u.searchParams.get("itag") || 0) || 0;
+  const wantClient = (u.searchParams.get("c") || "").toUpperCase();
+  const name = u.searchParams.get("name") || "";
+  const range = request.headers.get("range");
+  const attempts = [];
+
+  const order = wantClient
+    ? [CLIENTS.find((c) => c.name === wantClient), ...CLIENTS.filter((c) => c.name !== wantClient)].filter(Boolean)
+    : CLIENTS;
+
+  for (let round = 0; round < 2; round++) {
+    for (const client of order) {
+      let data;
+      try {
+        const visitor = client.visitor ? await visitorData() : null;
+        const res = await player(vid, client, visitor);
+        data = res.data;
+      } catch (err) {
+        attempts.push({ client: client.name, error: String(err && err.message ? err.message : err) });
+        continue;
+      }
+      const ps = data?.playabilityStatus || {};
+      if (ps.status !== "OK") {
+        attempts.push({ client: client.name, playability: ps.status, reason: ps.reason || "" });
+        if (["ERROR", "UNPLAYABLE"].includes(ps.status)) break;
+        continue;
+      }
+      const sd = data.streamingData || {};
+      const raw = [...(sd.formats || []), ...(sd.adaptiveFormats || [])].filter((f) => f.url);
+      let pick = null;
+      if (wantItag) {
+        pick = raw.find((f) => Number(f.itag) === wantItag) || null;
+        if (!pick) {
+          attempts.push({ client: client.name, missing_itag: wantItag });
+          continue;
+        }
+      } else {
+        const progressive = raw.filter((f) => (f.mimeType || "").startsWith("video/") && f.audioQuality);
+        pick = progressive.sort((a, b) => (b.height || 0) - (a.height || 0))[0]
+          || raw.filter((f) => (f.mimeType || "").startsWith("video/"))
+            .sort((a, b) => (b.height || 0) - (a.height || 0))[0];
+        if (!pick) {
+          attempts.push({ client: client.name, error: "no video stream" });
+          continue;
+        }
+      }
+
+      const headers = new Headers({
+        "user-agent": client.ua,
+        "x-youtube-client-name": client.id,
+        "x-youtube-client-version": client.ver,
+        origin: "https://www.youtube.com",
+        referer: "https://www.youtube.com/",
+        "accept-language": "en-US,en;q=0.9",
+      });
+      if (range) headers.set("range", range);
+
+      let upstream;
+      try {
+        upstream = await fetch(pick.url, { headers, redirect: "follow" });
+      } catch (err) {
+        attempts.push({ client: client.name, itag: pick.itag, error: String(err && err.message ? err.message : err) });
+        continue;
+      }
+      if (upstream.status === 200 || upstream.status === 206) {
+        const out = new Headers(CORS);
+        out.set("content-type", (pick.mimeType || "application/octet-stream").split(";")[0]);
+        out.set("x-grabnova-client", client.name);
+        out.set("x-grabnova-itag", String(pick.itag || ""));
+        for (const k of ["content-length", "content-range", "accept-ranges"]) {
+          const v = upstream.headers.get(k);
+          if (v) out.set(k, v);
+        }
+        if (name) out.set("content-disposition", `attachment; filename="${name}"`);
+        return new Response(upstream.body, { status: upstream.status, headers: out });
+      }
+      attempts.push({ client: client.name, itag: pick.itag, http: upstream.status });
+      try { await upstream.body?.cancel(); } catch (_) { /* ignore */ }
+    }
+    if (attempts.some((a) => a.playability === "ERROR" || a.playability === "UNPLAYABLE")) break;
+  }
+
+  return json({ ok: false, error: "no stream served", attempts }, 502);
+}
+
 export default {
   async fetch(request) {
     if (request.method === "OPTIONS") return new Response(null, { headers: CORS });
     const { pathname } = new URL(request.url);
     try {
-      if (pathname === "/health") return json({ ok: true });
+      if (pathname === "/health")
+        return json({ ok: true, version: VERSION, routes: ["/health", "/info", "/stream", "/grab"] });
       if (pathname === "/info") return await info(request);
       if (pathname === "/stream") return await stream(request);
-      return json({ ok: false, error: "use /info?u= or /stream?u=", routes: ["/health", "/info", "/stream"] }, 404);
+      if (pathname === "/grab") return await grab(request);
+      return json({ ok: false, error: "use /info?u=, /stream?u= or /grab?u=",
+                    version: VERSION, routes: ["/health", "/info", "/stream", "/grab"] }, 404);
     } catch (err) {
       return json({ ok: false, error: String(err && err.message ? err.message : err) }, 500);
     }
