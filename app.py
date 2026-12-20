@@ -1808,6 +1808,29 @@ def _yt_mux(info: dict, title: str, video: dict, audio: Optional[dict]) -> Optio
     return path
 
 
+def _yt_fallbacks(info: dict, audio: Optional[dict]) -> list:
+    """Rungs to try when the first pick is too heavy: mp4 first, then anything small."""
+    formats = info.get("options") or []
+    out: list = []
+    best = _yt_best_mp4(info, audio)
+    if best:
+        out.append(best)
+    prog = _relay_pick(info, "progressive")
+    if prog:
+        out.append(prog)
+    videos = [f for f in formats if f.get("height") and not f.get("has_audio")]
+    for cand in sorted(videos, key=lambda f: (f.get("filesize") or 10 ** 12)):
+        if _relay_fits(cand, audio):
+            out.append(cand)
+    seen, unique = set(), []
+    for f in out:
+        fid = f.get("format_id")
+        if fid and fid not in seen:
+            seen.add(fid)
+            unique.append(f)
+    return unique
+
+
 def _yt_serve_muxed(path: Path, title: str) -> FileResponse:
     """Serve a muxed file with a name + media type that match its container."""
     suffix = (path.suffix.lstrip(".") or "mp4").lower()
@@ -1863,17 +1886,19 @@ async def _yt_download(url: str, format_id: str, is_audio: bool, title: str, req
     if muxed:
         return _yt_serve_muxed(muxed, title)
 
-    # The tall rung was too heavy to fetch twice: step down to the biggest mp4
-    # that still fits with audio, so the user gets a real file, not a silent one.
-    fallback = _yt_best_mp4(info, audio)
-    if fallback and fallback.get("format_id") != chosen.get("format_id"):
+    # The tall rung was too heavy to fetch: step down until something fits, so
+    # the user still gets sound instead of a silent video-only file.
+    for fallback in _yt_fallbacks(info, audio):
+        if fallback.get("format_id") == chosen.get("format_id"):
+            continue
         if fallback.get("has_audio") and fallback.get("height"):
             return await _relay_pipe(fallback, _relay_ascii(title, "mp4"), request, "video/mp4")
         muxed = await loop.run_in_executor(None, _yt_mux, info, title, fallback, audio)
         if muxed:
             return _yt_serve_muxed(muxed, title)
 
-    # Muxing impossible (too big / no ffmpeg) -> send the video-only stream, named honestly.
+    # Nothing can be muxed (no ffmpeg / no audio track) -> send the video-only
+    # stream, named honestly, rather than a broken file.
     ext = chosen.get("ext") or "mp4"
     return await _relay_pipe(chosen, _relay_ascii(title, ext), request,
                              "video/mp4" if ext == "mp4" else "video/webm")
