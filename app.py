@@ -1511,7 +1511,7 @@ def _relay_open(media: str, client: Optional[str] = None):
 def _relay_pick(info: dict, want: str) -> Optional[dict]:
     """want: 'audio' -> best audio-only, 'video' -> tallest video-only,
     'progressive' -> a stream that already has both."""
-    formats = info.get("formats") or []
+    formats = info.get("formats") or info.get("options") or []
 
     def meta(f):
         try:
@@ -1565,7 +1565,7 @@ def _relay_probe(format_id: str) -> bool:
 
 def _relay_streamable(info: dict, want: str, limit: int = 4) -> Optional[dict]:
     """First candidate of this kind that provably streams."""
-    formats = info.get("formats") or []
+    formats = info.get("formats") or info.get("options") or []
     if want == "audio":
         pool = [f for f in formats if f.get("has_audio") and not f.get("height")]
         pool.sort(key=lambda f: -(f.get("filesize") or 0))
