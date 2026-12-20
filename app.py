@@ -1519,10 +1519,13 @@ def _relay_failure(exc: Exception) -> str:
 # Range header - and it refuses ranges much bigger than 10 MB too (verified live:
 # bytes=0- -> 403, bytes=0-10485759 -> 206, bytes=0-64641075 -> 403). So every
 # download is pulled as a chain of bounded windows.
-_RELAY_WINDOW = 10 * 1024 * 1024
-_RELAY_WINDOW_STEPS = (10 * 1024 * 1024, 2 * 1024 * 1024, 512 * 1024,
+# 2 MB is the largest Range googlevideo answers reliably for these URLs; asking
+# for more just burns a full mint+retry cycle inside the Worker, so windows start
+# small and only grow while they keep succeeding.
+_RELAY_WINDOW = 2 * 1024 * 1024
+_RELAY_WINDOW_STEPS = (2 * 1024 * 1024, 1024 * 1024, 512 * 1024,
                        128 * 1024, 32 * 1024)
-APP_REV = "grab-4"
+APP_REV = "grab-5"
 
 
 _grab_state: dict = {"checked": 0.0, "ready": False}
