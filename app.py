@@ -8,6 +8,7 @@ import asyncio
 import socket
 import subprocess
 import urllib.request
+import urllib.parse
 import urllib.error
 from typing import Optional
 from urllib.parse import quote
@@ -1521,13 +1522,62 @@ def _relay_failure(exc: Exception) -> str:
 _RELAY_WINDOW = 10 * 1024 * 1024
 _RELAY_WINDOW_STEPS = (10 * 1024 * 1024, 2 * 1024 * 1024, 512 * 1024,
                        128 * 1024, 32 * 1024)
-APP_REV = "win-10"
+APP_REV = "grab-2"
+
+
+_grab_state: dict = {"checked": 0.0, "ready": False}
+
+
+def _relay_grab_ready() -> bool:
+    """Does the deployed Worker offer /grab (mint + stream in one invocation)?"""
+    if not _relay_enabled():
+        return False
+    if time.time() - (_grab_state.get("checked") or 0) < 300:
+        return bool(_grab_state.get("ready"))
+    ready = False
+    try:
+        data = _http_json(f"{GN_RELAY}/health", timeout=8)
+        routes = (data or {}).get("routes") or []
+        ready = "/grab" in routes
+    except Exception as exc:  # noqa: BLE001
+        _log(f"relay: health probe failed: {type(exc).__name__}")
+    _grab_state.update({"checked": time.time(), "ready": ready})
+    return ready
+
+
+def _relay_grab_url(video_url: str, media: str, client: Optional[str] = None) -> Optional[str]:
+    """Turn a pick into a /grab call: the video id plus the rung's itag."""
+    vid = _youtube_id(video_url or "") or ""
+    if not vid or not media:
+        return None
+    try:
+        query = urllib.parse.parse_qs(urllib.parse.urlsplit(media).query)
+        itag = (query.get("itag") or [""])[0]
+    except Exception:  # noqa: BLE001
+        return None
+    if not itag:
+        return None
+    url = f"{GN_RELAY}/grab?u={quote(vid, safe='')}&itag={quote(itag, safe='')}"
+    if client:
+        url += f"&c={quote(client, safe='')}"
+    return url
 
 
 def _relay_open(media: str, client: Optional[str] = None,
-                byte_range: str = f"bytes=0-{_RELAY_WINDOW - 1}"):
+                byte_range: str = f"bytes=0-{_RELAY_WINDOW - 1}",
+                video_url: str = ""):
+    """Open a stream through the relay, preferring the one-shot /grab route.
+
+    /stream replays a URL minted by an earlier request; /grab mints and streams
+    inside the same invocation, which is what keeps googlevideo happy.
+    """
     headers = {"User-Agent": "GrabNova/1.0", "Range": byte_range}
-    req = urllib.request.Request(_relay_stream_url(media, client), headers=headers)
+    target = None
+    if _relay_grab_ready():
+        target = _relay_grab_url(video_url, media, client)
+    if not target:
+        target = _relay_stream_url(media, client)
+    req = urllib.request.Request(target, headers=headers)
     return urllib.request.urlopen(req, timeout=120)
 
 
@@ -1549,7 +1599,7 @@ def _yt_refresh_pick(url: str, pick: dict) -> Optional[dict]:
 
 
 def _relay_stream_windows(pick: dict, start: int = 0, total: Optional[int] = None,
-                         refresh=None):
+                          refresh=None, video_url: str = ""):
     """Yield one stream as a sequence of Range windows, adaptively sized.
 
     googlevideo refuses a fetch per request, not per video: the same rung that
@@ -1572,7 +1622,7 @@ def _relay_stream_windows(pick: dict, start: int = 0, total: Optional[int] = Non
         if known:
             end = min(end, known - 1)
         try:
-            resp = _relay_open(media, client, f"bytes={pos}-{end}")
+            resp = _relay_open(media, client, f"bytes={pos}-{end}", video_url)
         except urllib.error.HTTPError as exc:  # noqa: PERF203
             if exc.code in (403, 416) and step + 1 < len(_RELAY_WINDOW_STEPS):
                 step += 1
@@ -1863,7 +1913,8 @@ def _yt_payload(url: str, info: dict) -> dict:
 
 
 async def _relay_pipe(pick: dict, filename: str, request, media_type: str = "video/mp4",
-                      primed: Optional[tuple] = None, refresh=None):
+                      primed: Optional[tuple] = None, refresh=None,
+                      video_url: str = ""):
     """Same-origin byte pipe from the Worker, correct name + extension.
 
     The stream is pulled in bounded windows (see _RELAY_WINDOW) because a single
@@ -1878,7 +1929,7 @@ async def _relay_pipe(pick: dict, filename: str, request, media_type: str = "vid
     if primed:
         first, windows = primed
     else:
-        windows = _relay_stream_windows(pick, start, pick.get("filesize"), refresh)
+        windows = _relay_stream_windows(pick, start, pick.get("filesize"), refresh, video_url)
         loop = asyncio.get_event_loop()
         try:
             first = await loop.run_in_executor(None, next, windows)
@@ -1917,12 +1968,13 @@ _yt_mux_error: str = ""
 
 
 def _yt_mux(info: dict, title: str, video: dict, audio: Optional[dict],
-            refresh=None) -> Optional[Path]:
+            refresh=None, video_url: str = "") -> Optional[Path]:
     key = f"{video.get('format_id')}|{(audio or {}).get('format_id')}"
     cached = _YT_MUX_CACHE.get(key)
     if cached and Path(cached).exists():
         return Path(cached)
-    path = _relay_muxed_file(info, _relay_ascii(title, "mp4")[:-4], video, audio, refresh)
+    path = _relay_muxed_file(info, _relay_ascii(title, "mp4")[:-4], video, audio, refresh,
+                             video_url)
     if path:
         _YT_MUX_CACHE[key] = str(path)
     return path
@@ -1978,9 +2030,9 @@ def _yt_candidates(info: dict, chosen: Optional[dict], audio: Optional[dict]) ->
     return out
 
 
-async def _relay_prime(pick: dict, refresh=None) -> tuple:
+async def _relay_prime(pick: dict, refresh=None, video_url: str = "") -> tuple:
     """Open a stream and read its first chunk: (chunk, generator) or (None, reason)."""
-    gen = _relay_stream_windows(pick, refresh=refresh)
+    gen = _relay_stream_windows(pick, refresh=refresh, video_url=video_url)
     loop = asyncio.get_event_loop()
     try:
         first = await loop.run_in_executor(None, next, gen)
@@ -2042,14 +2094,14 @@ async def _yt_download(url: str, format_id: str, is_audio: bool, title: str, req
             if not audio:
                 audio_note = "no audio"
                 continue
-            first, gen = await _relay_prime(audio, _refresh)
+            first, gen = await _relay_prime(audio, _refresh, url)
             if first is None:
                 errors.append(gen)
                 continue
             ext = "mp3" if (audio.get("ext") or "") == "mp3" else "m4a"
             ctype = "audio/mpeg" if ext == "mp3" else "audio/mp4"
             return await _relay_pipe(audio, _relay_ascii(title, ext), request, ctype,
-                                     primed=(first, gen), refresh=_refresh)
+                                     primed=(first, gen), refresh=_refresh, video_url=url)
 
         chosen = None
         if want not in ("", "best", "None"):
@@ -2064,33 +2116,33 @@ async def _yt_download(url: str, format_id: str, is_audio: bool, title: str, req
             if time.time() - started > 250:
                 break
             if kind == "pipe":
-                first, gen = await _relay_prime(pick, _refresh)
+                first, gen = await _relay_prime(pick, _refresh, url)
                 if first is None:
                     errors.append(gen)
                     continue
                 ext = pick.get("ext") or "mp4"
                 ctype = "video/webm" if ext == "webm" else "video/mp4"
                 return await _relay_pipe(pick, _relay_ascii(title, ext), request, ctype,
-                                         primed=(first, gen), refresh=_refresh)
+                                         primed=(first, gen), refresh=_refresh, video_url=url)
 
             # Video-only rung: make sure both halves really stream before paying
             # for a full mux, or a burnt URL costs a 60 MB download for nothing.
             if mux_attempts >= 3:
                 continue
-            first, gen = await _relay_prime(pick, _refresh)
+            first, gen = await _relay_prime(pick, _refresh, url)
             if first is None:
                 errors.append(gen)
                 continue
             _relay_drop(gen)
             if audio:
-                afirst, agen = await _relay_prime(audio, _refresh)
+                afirst, agen = await _relay_prime(audio, _refresh, url)
                 if afirst is None:
                     errors.append(agen)
                     continue
                 _relay_drop(agen)
             mux_attempts += 1
             muxed = await loop.run_in_executor(None, _yt_mux, info, title, pick, audio,
-                                               _refresh)
+                                               _refresh, url)
             if muxed:
                 return _yt_serve_muxed(muxed, title)
             errors.append(_yt_mux_error or "mux failed")
@@ -2192,7 +2244,8 @@ def _relay_fittable_video(info: dict, audio: Optional[dict], cap_mb: int = 150) 
 
 
 def _relay_muxed_file(info: dict, safe_title: str, video: Optional[dict] = None,
-                      audio: Optional[dict] = None, refresh=None) -> Optional[Path]:
+                      audio: Optional[dict] = None, refresh=None,
+                      video_url: str = "") -> Optional[Path]:
     """Download a video + audio pair through the relay and mux them to mp4."""
     ffmpeg = get_ffmpeg_location()
     video = video or _relay_pick(info, "video")
@@ -2219,7 +2272,7 @@ def _relay_muxed_file(info: dict, safe_title: str, video: Optional[dict] = None,
     try:
         for target, opt in ((vpath, video), (apath, audio)):
             with open(target, "wb") as fh:
-                for chunk in _relay_stream_windows(opt, refresh=refresh):
+                for chunk in _relay_stream_windows(opt, refresh=refresh, video_url=video_url):
                     fh.write(chunk)
         cmd = [ffmpeg, "-y", "-loglevel", "error", "-i", str(vpath), "-i", str(apath),
                "-c", "copy", "-map", "0:v:0", "-map", "1:a:0"]
