@@ -1521,7 +1521,7 @@ def _relay_failure(exc: Exception) -> str:
 _RELAY_WINDOW = 10 * 1024 * 1024
 _RELAY_WINDOW_STEPS = (10 * 1024 * 1024, 2 * 1024 * 1024, 512 * 1024,
                        128 * 1024, 32 * 1024)
-APP_REV = "win-9"
+APP_REV = "win-10"
 
 
 def _relay_open(media: str, client: Optional[str] = None,
@@ -2885,6 +2885,32 @@ async def yt_test(url: str = Query(""), pot: int = Query(0),
             finally:
                 pass
         payload["relaystream"] = await asyncio.get_event_loop().run_in_executor(None, _rs)
+        payload["elapsed"] = round(time.time() - started, 2)
+        return payload
+    if src == "bytestream":
+        # Read one whole window through the Worker: does it truncate or refuse?
+        def _bs():
+            info = _relay_info(url)
+            if not info:
+                return {"ok": False, "error": "relay info failed"}
+            idx = max(0, min(int(pick or 0), len(info["options"]) - 1))
+            option = info["options"][idx]
+            total = 0
+            try:
+                with _relay_open(_relay_decode(option["format_id"]),
+                                 _relay_client_of(option["format_id"]),
+                                 rg or "bytes=0-1048575") as resp:
+                    while True:
+                        chunk = resp.read(65536)
+                        if not chunk:
+                            break
+                        total += len(chunk)
+                return {"ok": True, "bytes": total, "pick": option.get("quality"),
+                        "range": rg or "bytes=0-1048575"}
+            except Exception as exc:  # noqa: BLE001
+                return {"ok": False, "bytes": total, "pick": option.get("quality"),
+                        "error": _relay_failure(exc)}
+        payload["bytestream"] = await asyncio.get_event_loop().run_in_executor(None, _bs)
         payload["elapsed"] = round(time.time() - started, 2)
         return payload
     if src == "directfetch":
