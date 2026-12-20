@@ -1525,7 +1525,7 @@ def _relay_failure(exc: Exception) -> str:
 _RELAY_WINDOW = 2 * 1024 * 1024
 _RELAY_WINDOW_STEPS = (2 * 1024 * 1024, 1024 * 1024, 512 * 1024,
                        128 * 1024, 32 * 1024)
-APP_REV = "grab-5"
+APP_REV = "grab-6"
 
 
 _grab_state: dict = {"checked": 0.0, "ready": False}
@@ -2834,7 +2834,8 @@ async def yt_test(url: str = Query(""), pot: int = Query(0),
                   client: str = Query(""), warp: str = Query(""), src: str = Query(""),
                   fmt: str = Query(""), audio: int = Query(0),
                   full: int = Query(0), pick: int = Query(0),
-                  rg: str = Query("")):
+                  rg: str = Query(""), rng: str = Query(""),
+                  norange: int = Query(0)):
     """Public, read-only smoke test: does this deployment still hit the bot check?
 
     Example: /api/yt-test?url=https://www.youtube.com/shorts/UfmcxX3R9Q0
@@ -2963,9 +2964,12 @@ async def yt_test(url: str = Query(""), pot: int = Query(0),
             target = f"{GN_RELAY}/grab?u={quote(vid, safe='')}&itag={quote(itag, safe='')}"
             if cname:
                 target += f"&c={quote(cname, safe='')}"
-            req = urllib.request.Request(target, headers={"User-Agent": _STREAM_UA,
-                                                          "Range": "bytes=0-1048575"})
-            out = {"itag": itag, "client": cname, "grab_ready": _relay_grab_ready()}
+            probe_headers = {"User-Agent": _STREAM_UA}
+            if not norange:
+                probe_headers["Range"] = rng or "bytes=0-1048575"
+            req = urllib.request.Request(target, headers=probe_headers)
+            out = {"itag": itag, "client": cname, "range_sent": probe_headers.get("Range"),
+                   "grab_ready": _relay_grab_ready()}
             try:
                 with urllib.request.urlopen(req, timeout=60) as resp:
                     blob = resp.read(262144)
