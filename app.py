@@ -1933,7 +1933,7 @@ async def download_video(
                                         filename=f"{safe_title}.mp4")
                 pick = _relay_pick(relayed, "progressive")
                 if pick:
-                    media = _relay_decode(pick["format_id"])
+                    media = _relay_decode(pick_opt["format_id"])
                     try:
                         upstream = await asyncio.get_event_loop().run_in_executor(
                             None, _relay_open, media)
