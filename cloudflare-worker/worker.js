@@ -116,7 +116,12 @@ async function visitorData() {
     const res = await fetch("https://www.youtube.com/sw.js_data", {
       headers: { "user-agent": web.ua },
     });
-    const text = await res.text();
+    const text = (await res.text()).replace(/^\)\]\}'/, "");
+    try {
+      const body = JSON.parse(text);
+      const vd = body?.[0]?.[2]?.[0]?.[13];
+      if (vd) return vd;
+    } catch (_) { /* not json, scan it */ }
     const hit = text.match(/Cgt[A-Za-z0-9_%=-]{20,}/);
     if (hit) return hit[0];
   } catch (_) { /* fall through */ }
