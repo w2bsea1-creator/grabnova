@@ -56,7 +56,7 @@ const CLIENTS = [
   },
 ];
 
-const VERSION = "7";
+const VERSION = "8";
 
 const CORS = {
   "access-control-allow-origin": "*",
@@ -99,7 +99,7 @@ async function visitorData() {
   }
 }
 
-async function player(vid, client, visitor) {
+async function player(vid, client, visitor, pot) {
   const context = {
     client: {
       clientName: client.name,
@@ -126,7 +126,12 @@ async function player(vid, client, visitor) {
         origin: "https://www.youtube.com",
         "accept-language": "en-US,en;q=0.9",
       },
-      body: JSON.stringify({ context, videoId: vid, contentCheckOk: true, racyCheckOk: true }),
+      body: JSON.stringify({
+        context, videoId: vid, contentCheckOk: true, racyCheckOk: true,
+        // A PO token is what lifts the "sign in to confirm you're not a bot"
+        // refusal and the ~1 MB per-URL cap that comes with it.
+        ...(pot ? { serviceIntegrityDimensions: { poToken: pot } } : {}),
+      }),
     }
   );
   return { status: res.status, data: await res.json() };
@@ -262,19 +267,27 @@ async function grab(request) {
   const wantHeight = Number(u.searchParams.get("h") || 0) || 0;
   const wantClient = (u.searchParams.get("c") || "").toUpperCase();
   const name = u.searchParams.get("name") || "";
+  const pot = u.searchParams.get("pot") || "";
   const range = request.headers.get("range");
   const attempts = [];
 
-  const order = wantClient
-    ? [CLIENTS.find((c) => c.name === wantClient), ...CLIENTS.filter((c) => c.name !== wantClient)].filter(Boolean)
+  // With a PO token, the clients that actually accept one come first: their
+  // stream URLs are not capped at ~1 MB the way the token-less ones are.
+  const POT_CLIENTS = ["TVHTML5", "WEB_EMBEDDED_PLAYER", "MWEB", "WEB"];
+  const base = pot
+    ? [...CLIENTS.filter((c) => POT_CLIENTS.includes(c.name)),
+       ...CLIENTS.filter((c) => !POT_CLIENTS.includes(c.name))]
     : CLIENTS;
+  const order = wantClient
+    ? [CLIENTS.find((c) => c.name === wantClient), ...base.filter((c) => c.name !== wantClient)].filter(Boolean)
+    : base;
 
   for (let round = 0; round < 3; round++) {
     for (const client of order) {
       let data;
       try {
         const visitor = client.visitor ? await visitorData() : null;
-        const res = await player(vid, client, visitor);
+        const res = await player(vid, client, visitor, pot);
         data = res.data;
       } catch (err) {
         attempts.push({ client: client.name, error: String(err && err.message ? err.message : err) });
@@ -349,7 +362,7 @@ async function grab(request) {
     }
   }
 
-  return json({ ok: false, error: "no stream served", attempts }, 502);
+  return json({ ok: false, error: "no stream served", pot: pot ? "yes" : "no", attempts }, 502);
 }
 
 export default {
