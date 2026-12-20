@@ -1519,7 +1519,7 @@ def _relay_failure(exc: Exception) -> str:
 # bytes=0- -> 403, bytes=0-10485759 -> 206, bytes=0-64641075 -> 403). So every
 # download is pulled as a chain of bounded windows.
 _RELAY_WINDOW = 10 * 1024 * 1024
-APP_REV = "win-2"
+APP_REV = "win-3"
 
 
 def _relay_open(media: str, client: Optional[str] = None,
@@ -1806,7 +1806,8 @@ def _yt_payload(url: str, info: dict) -> dict:
     }
 
 
-async def _relay_pipe(pick: dict, filename: str, request, media_type: str = "video/mp4"):
+async def _relay_pipe(pick: dict, filename: str, request, media_type: str = "video/mp4",
+                      primed: Optional[tuple] = None):
     """Same-origin byte pipe from the Worker, correct name + extension.
 
     The stream is pulled in bounded windows (see _RELAY_WINDOW) because a single
@@ -1817,21 +1818,24 @@ async def _relay_pipe(pick: dict, filename: str, request, media_type: str = "vid
     match = re.match(r"bytes=(\d+)-", request.headers.get("range") or "")
     if match:
         start = int(match.group(1))
-    windows = _relay_stream_windows(pick, start, pick.get("filesize"))
 
-    loop = asyncio.get_event_loop()
-    try:
-        first = await loop.run_in_executor(None, next, windows)
-    except StopIteration:
-        return JSONResponse({"success": False, "error": "This stream is empty."},
-                            status_code=502)
-    except Exception as exc:  # noqa: BLE001
-        detail = _relay_failure(exc)
-        _log(f"yt: pipe failed: {detail}")
-        return JSONResponse({"success": False,
-                             "error": "YouTube refused this stream - pick another quality.",
-                             "detail": detail},
-                            status_code=502)
+    if primed:
+        first, windows = primed
+    else:
+        windows = _relay_stream_windows(pick, start, pick.get("filesize"))
+        loop = asyncio.get_event_loop()
+        try:
+            first = await loop.run_in_executor(None, next, windows)
+        except StopIteration:
+            return JSONResponse({"success": False, "error": "This stream is empty."},
+                                status_code=502)
+        except Exception as exc:  # noqa: BLE001
+            detail = _relay_failure(exc)
+            _log(f"yt: pipe failed: {detail}")
+            return JSONResponse({"success": False,
+                                 "error": "YouTube refused this stream - pick another quality.",
+                                 "detail": detail},
+                                status_code=502)
 
     headers = {"Content-Disposition": _disposition(filename), "Cache-Control": "no-store",
                "Accept-Ranges": "bytes"}
@@ -1900,67 +1904,115 @@ def _yt_serve_muxed(path: Path, title: str) -> FileResponse:
                         headers={"Content-Disposition": _disposition(name)})
 
 
-async def _yt_download(url: str, format_id: str, is_audio: bool, title: str, request):
-    """One entry point for every YouTube download the page can ask for."""
+def _yt_candidates(info: dict, chosen: Optional[dict], audio: Optional[dict]) -> list:
+    """Ordered (kind, pick) attempts: what the user asked for, then what fits."""
+    out: list = []
+
+    def _add(pick: Optional[dict]):
+        if not pick or not pick.get("format_id"):
+            return
+        kind = "pipe" if (pick.get("has_audio") and pick.get("height")) else "mux"
+        if all(p.get("format_id") != pick.get("format_id") for _, p in out):
+            out.append((kind, pick))
+
+    _add(chosen)
+    for cand in _yt_fallbacks(info, audio):
+        _add(cand)
+    return out
+
+
+async def _relay_prime(pick: dict) -> tuple:
+    """Open a stream and read its first chunk: (chunk, generator) or (None, reason)."""
+    gen = _relay_stream_windows(pick)
     loop = asyncio.get_event_loop()
-    info = await loop.run_in_executor(None, _yt_info, url)
-    if not info:
-        unavailable = _relay_reason == "unavailable"
+    try:
+        first = await loop.run_in_executor(None, next, gen)
+        return first, gen
+    except StopIteration:
+        return None, "empty stream"
+    except Exception as exc:  # noqa: BLE001
+        detail = _relay_failure(exc)
+        _log(f"yt: prime failed ({pick.get('quality')}): {detail}")
+        return None, detail
+
+
+async def _yt_download(url: str, format_id: str, is_audio: bool, title: str, request):
+    """One entry point for every YouTube download the page can ask for.
+
+    googlevideo binds every stream URL to the IP that minted it, and the relay
+    mints them from whichever edge answers. Some of those URLs are therefore
+    refused from a later request, so a refusal just means "try the next rung" -
+    and after a full ladder fails the info is re-resolved to get fresh URLs.
+    """
+    loop = asyncio.get_event_loop()
+    want = str(format_id or "best")
+    started = time.time()
+    errors: list = []
+    unavailable = False
+
+    for _ in range(3):
+        info = await loop.run_in_executor(None, _yt_info, url)
+        if not info:
+            unavailable = (_relay_reason == "unavailable")
+            if unavailable:
+                break
+            await asyncio.sleep(0.5)
+            continue
+
+        audio = _relay_pick(info, "audio")
+        formats = info.get("options") or []
+
+        if is_audio:
+            picks = [audio] if audio else []
+            if not picks:
+                return JSONResponse({"success": False, "error": "No audio track available."},
+                                    status_code=502)
+            ladder = [("pipe", pick) for pick in picks]
+        else:
+            chosen = None
+            if want not in ("", "best", "None"):
+                chosen = next((f for f in formats if f.get("format_id") == want), None)
+            if chosen is None:
+                chosen = _relay_pick(info, "progressive") or _yt_best_mp4(info, audio)
+            if chosen is None:
+                return JSONResponse({"success": False, "error": "No downloadable format found."},
+                                    status_code=502)
+            ladder = _yt_candidates(info, chosen, audio)
+
+        for kind, pick in ladder:
+            if time.time() - started > 220:
+                break
+            if kind == "pipe":
+                first, gen = await _relay_prime(pick)
+                if first is None:
+                    errors.append(gen)
+                    continue
+                if is_audio:
+                    ext = "mp3" if (pick.get("ext") or "") == "mp3" else "m4a"
+                    ctype = "audio/mpeg" if ext == "mp3" else "audio/mp4"
+                else:
+                    ext = pick.get("ext") or "mp4"
+                    ctype = "video/webm" if ext == "webm" else "video/mp4"
+                return await _relay_pipe(pick, _relay_ascii(title, ext), request, ctype,
+                                         primed=(first, gen))
+            muxed = await loop.run_in_executor(None, _yt_mux, info, title, pick, audio)
+            if muxed:
+                return _yt_serve_muxed(muxed, title)
+            errors.append(_yt_mux_error or "mux failed")
+
+        # Fresh URLs for the next round; the cached ones are IP-bound and burnt.
+        _YT_INFO_CACHE.pop(_youtube_id(url) or url, None)
+
+    if unavailable:
         return JSONResponse(
             {"success": False,
-             "error": "This YouTube video is unavailable (removed, private or region-locked)."
-                      if unavailable else
-                      "YouTube relay is busy right now - please try again in a moment."},
-            status_code=404 if unavailable else 502)
-
-    formats = info.get("options") or []
-    audio = _relay_pick(info, "audio")
-
-    if is_audio:
-        pick = audio or _relay_pick(info, "progressive")
-        if not pick:
-            return JSONResponse({"success": False, "error": "No audio track available."},
-                                status_code=502)
-        if (pick.get("ext") or "") == "mp3":
-            return await _relay_pipe(pick, _relay_ascii(title, "mp3"), request, "audio/mpeg")
-        return await _relay_pipe(pick, _relay_ascii(title, "m4a"), request, "audio/mp4")
-
-    chosen = None
-    if str(format_id) not in ("", "best", "None"):
-        chosen = next((f for f in formats if f.get("format_id") == str(format_id)), None)
-
-    if chosen is None:
-        chosen = _relay_pick(info, "progressive") or _yt_best_mp4(info, audio)
-
-    if chosen is None:
-        return JSONResponse({"success": False, "error": "No downloadable format found."},
-                            status_code=502)
-
-    # Already carries sound -> straight pipe, instant.
-    if chosen.get("has_audio") and chosen.get("height"):
-        return await _relay_pipe(chosen, _relay_ascii(title, "mp4"), request, "video/mp4")
-
-    # Video-only -> mux with the audio track so the file is never silent.
-    muxed = await loop.run_in_executor(None, _yt_mux, info, title, chosen, audio)
-    if muxed:
-        return _yt_serve_muxed(muxed, title)
-
-    # The tall rung was too heavy to fetch: step down until something fits, so
-    # the user still gets sound instead of a silent video-only file.
-    for fallback in _yt_fallbacks(info, audio):
-        if fallback.get("format_id") == chosen.get("format_id"):
-            continue
-        if fallback.get("has_audio") and fallback.get("height"):
-            return await _relay_pipe(fallback, _relay_ascii(title, "mp4"), request, "video/mp4")
-        muxed = await loop.run_in_executor(None, _yt_mux, info, title, fallback, audio)
-        if muxed:
-            return _yt_serve_muxed(muxed, title)
-
-    # Nothing can be muxed (no ffmpeg / no audio track) -> send the video-only
-    # stream, named honestly, rather than a broken file.
-    ext = chosen.get("ext") or "mp4"
-    return await _relay_pipe(chosen, _relay_ascii(title, ext), request,
-                             "video/mp4" if ext == "mp4" else "video/webm")
+             "error": "This YouTube video is unavailable (removed, private or region-locked)."},
+            status_code=404)
+    return JSONResponse({"success": False,
+                         "error": "YouTube refused every stream for this video. "
+                                  "Please try again in a moment.",
+                         "detail": "; ".join(errors[-3:])[:300]},
+                        status_code=502)
 
 
 _STREAM_UA = ("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
