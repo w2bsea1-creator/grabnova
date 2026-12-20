@@ -57,7 +57,7 @@ const CLIENTS = [
   },
 ];
 
-const VERSION = "10";
+const VERSION = "11";
 
 const CORS = {
   "access-control-allow-origin": "*",
@@ -342,7 +342,7 @@ async function grab(request) {
   // one client that does serve the first megabyte.
   const acceptsPot = new Set(POT_CLIENTS);
   const base = pot
-    ? [...CLIENTS.filter((c) => POT_CLIENTS.includes(c.name)),
+    ? [...POT_CLIENTS.map((n) => CLIENTS.find((c) => c.name === n)).filter(Boolean),
        ...CLIENTS.filter((c) => !POT_CLIENTS.includes(c.name))]
     : CLIENTS;
   const order = wantClient
@@ -384,7 +384,7 @@ async function grab(request) {
           // A 360p stream is not a substitute for the 1080p the page promised, so
           // a rung that is far off the requested height loses to the next client.
           if (kind === "video" && wantHeight && pick
-              && Math.abs((pick.height || 0) - wantHeight) > 200) {
+              && (pick.height || 0) < wantHeight * 0.6) {
             attempts.push({ client: client.name, missing_itag: wantItag,
                             took: pick.itag, too_low: pick.height || 0 });
             continue;
@@ -392,11 +392,29 @@ async function grab(request) {
           attempts.push({ client: client.name, missing_itag: wantItag, took: pick?.itag ?? null });
           if (!pick) continue;
         }
+      } else if (wantKind === "audio") {
+        const audioOnly = raw.filter((f) => (f.mimeType || "").startsWith("audio/"));
+        audioOnly.sort((a, b) => {
+          const da = (a.audioTrack && a.audioTrack.audioIsDefault) ? 0 : 1;
+          const db = (b.audioTrack && b.audioTrack.audioIsDefault) ? 0 : 1;
+          return da - db || (Number(b.bitrate) || 0) - (Number(a.bitrate) || 0);
+        });
+        pick = audioOnly[0] || null;
+        if (!pick) {
+          attempts.push({ client: client.name, error: "no audio stream" });
+          continue;
+        }
       } else {
-        const progressive = raw.filter((f) => (f.mimeType || "").startsWith("video/") && f.audioQuality);
-        pick = progressive.sort((a, b) => (b.height || 0) - (a.height || 0))[0]
+        const videoOnly = raw.filter((f) => (f.mimeType || "").startsWith("video/") && !f.audioQuality);
+        videoOnly.sort((a, b) => {
+          const da = Math.abs((a.height || 0) - wantHeight);
+          const db = Math.abs((b.height || 0) - wantHeight);
+          return da - db || (Number(b.contentLength) || 0) - (Number(a.contentLength) || 0);
+        });
+        pick = videoOnly[0]
           || raw.filter((f) => (f.mimeType || "").startsWith("video/"))
-            .sort((a, b) => (b.height || 0) - (a.height || 0))[0];
+            .sort((a, b) => (b.height || 0) - (a.height || 0))[0]
+          || null;
         if (!pick) {
           attempts.push({ client: client.name, error: "no video stream" });
           continue;
@@ -427,6 +445,7 @@ async function grab(request) {
         out.set("x-grabnova-client", client.name);
         out.set("x-grabnova-itag", String(pick.itag || ""));
         if (pick.height) out.set("x-grabnova-height", String(pick.height));
+        if (wantItag && Number(pick.itag) !== wantItag) out.set("x-grabnova-substitute", String(wantItag));
         out.set("x-grabnova-pot-url",
           /[?&]pot=/.test(media) ? (pot ? "token" : "upstream") : "none");
         for (const k of ["content-length", "content-range", "accept-ranges"]) {
