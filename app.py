@@ -1522,10 +1522,10 @@ def _relay_failure(exc: Exception) -> str:
 # 2 MB is the largest Range googlevideo answers reliably for these URLs; asking
 # for more just burns a full mint+retry cycle inside the Worker, so windows start
 # small and only grow while they keep succeeding.
-_RELAY_WINDOW = 2 * 1024 * 1024
-_RELAY_WINDOW_STEPS = (2 * 1024 * 1024, 1024 * 1024, 512 * 1024,
-                       128 * 1024, 32 * 1024)
-APP_REV = "grab-7"
+_RELAY_WINDOW = 1024 * 1024
+_RELAY_WINDOW_STEPS = (1024 * 1024, 512 * 1024, 256 * 1024,
+                       64 * 1024, 16 * 1024)
+APP_REV = "grab-8"
 
 
 _grab_state: dict = {"checked": 0.0, "ready": False}
