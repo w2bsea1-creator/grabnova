@@ -1502,11 +1502,16 @@ def _relay_stream_url(media: str, client: Optional[str] = None) -> str:
 
 
 def _relay_failure(exc: Exception) -> str:
-    """Short, log-safe description of a relay failure (status/message only)."""
+    """Short, log-safe description of a relay failure (status + upstream body)."""
     code = getattr(exc, "code", None)
     reason = getattr(exc, "reason", None)
     text = str(reason or exc)[:120].replace("\n", " ")
-    return f"{type(exc).__name__}{f' {code}' if code else ''}: {text}"
+    body = ""
+    try:
+        body = (exc.read() or b"")[:200].decode("utf-8", "replace").replace("\n", " ")
+    except Exception:  # noqa: BLE001
+        body = ""
+    return f"{type(exc).__name__}{f' {code}' if code else ''}: {text}{f' | {body}' if body else ''}"
 
 
 # googlevideo refuses adaptive downloads with 403 unless the request carries a
@@ -1514,6 +1519,7 @@ def _relay_failure(exc: Exception) -> str:
 # bytes=0- -> 403, bytes=0-10485759 -> 206, bytes=0-64641075 -> 403). So every
 # download is pulled as a chain of bounded windows.
 _RELAY_WINDOW = 10 * 1024 * 1024
+APP_REV = "win-2"
 
 
 def _relay_open(media: str, client: Optional[str] = None,
@@ -2636,7 +2642,8 @@ async def yt_test(url: str = Query(""), pot: int = Query(0),
                              "error": "pass ?url=https://www.youtube.com/shorts/<id> (YouTube only)"},
                             status_code=400)
     started = time.time()
-    payload = {"ok": False, "url": url, "pot_mode": _pot_mode() or None,
+    payload = {"ok": False, "rev": APP_REV, "url": url,
+               "pot_mode": _pot_mode() or None,
                "js_runtime": _js_runtime().get("version")}
     if src == "proxylist":
         def _list():
@@ -2728,6 +2735,26 @@ async def yt_test(url: str = Query(""), pot: int = Query(0),
             finally:
                 pass
         payload["relaystream"] = await asyncio.get_event_loop().run_in_executor(None, _rs)
+        payload["elapsed"] = round(time.time() - started, 2)
+        return payload
+    if src == "windowstream":
+        def _ws():
+            info = _relay_info(url)
+            if not info:
+                return {"ok": False, "error": "relay info failed"}
+            idx = max(0, min(int(pick or 0), len(info["options"]) - 1))
+            option = info["options"][idx]
+            ropt = rg or None
+            gen = _relay_stream_windows(option) if not ropt else _relay_stream_windows(option)
+            try:
+                first = next(gen)
+                return {"ok": True, "pick": option.get("quality"),
+                        "ext": option.get("ext"), "first_chunk": len(first),
+                        "head": first[:4].hex()}
+            except Exception as exc:  # noqa: BLE001
+                return {"ok": False, "pick": option.get("quality"),
+                        "error": _relay_failure(exc)}
+        payload["windowstream"] = await asyncio.get_event_loop().run_in_executor(None, _ws)
         payload["elapsed"] = round(time.time() - started, 2)
         return payload
     if src == "dl":
