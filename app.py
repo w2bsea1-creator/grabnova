@@ -1593,14 +1593,15 @@ def _relay_redirect(pick: dict, name: str, media_type: str = "") -> RedirectResp
     return RedirectResponse(target, status_code=302)
 
 
-def _relay_muxed_file(info: dict, safe_title: str) -> Optional[Path]:
-    """Download best video + best audio through the relay and mux them to mp4."""
+def _relay_muxed_file(info: dict, safe_title: str, video: Optional[dict] = None,
+                      audio: Optional[dict] = None) -> Optional[Path]:
+    """Download a video + audio pair through the relay and mux them to mp4."""
     ffmpeg = get_ffmpeg_location()
-    video = _relay_pick(info, "video")
-    audio = _relay_pick(info, "audio")
+    video = video or _relay_pick(info, "video")
+    audio = audio or _relay_pick(info, "audio")
     if not video or not audio:
         return None
-    if (video.get("filesize") or 0) + (audio.get("filesize") or 0) > 350 * 1024 * 1024:
+    if (video.get("filesize") or 0) + (audio.get("filesize") or 0) > 150 * 1024 * 1024:
         _log("relay: too large to mux, will fall back")
         return None
     if not ffmpeg:
@@ -1954,41 +1955,48 @@ async def download_video(
             and (str(format_id).startswith("relay:") or str(format_id) in ("best", "bestaudio"))):
         loop = asyncio.get_event_loop()
         want_audio = bool(is_audio) or str(format_id) == "bestaudio"
-
-        # 1. the exact format the user picked, if it is a relay format and it plays
-        if str(format_id).startswith("relay:") and _relay_probe(str(format_id)):
-            ext = "m4a" if want_audio else ("mp4" if not is_audio else "mp3")
-            pick = {"format_id": str(format_id), "ext": ext}
-            return _relay_redirect(pick, safe_title)
-
-        # 2. otherwise resolve something that provably plays
         relayed = await loop.run_in_executor(None, _relay_info, url)
         if not relayed:
+            unavailable = _relay_reason == "unavailable"
             return JSONResponse(
                 {"success": False,
                  "error": "This YouTube video is unavailable (removed, private or "
-                          "region-locked)." if _relay_reason == "unavailable"
+                          "region-locked)." if unavailable
                           else "YouTube relay is busy right now - please try again."},
-                status_code=502)
+                status_code=404 if unavailable else 502)
 
+        options = relayed.get("options") or []
+        chosen = None
+        if str(format_id).startswith("relay:"):
+            chosen = next((o for o in options if o.get("format_id") == str(format_id)), None)
+        if chosen is None:
+            chosen = _relay_pick(relayed, "progressive") or _relay_pick(relayed, "video")
+
+        # audio request -> audio-only stream, no transcoding needed
         if want_audio:
-            pick = (_relay_streamable(relayed, "audio")
-                    or _relay_streamable(relayed, "progressive"))
+            pick = (_relay_pick(relayed, "audio") or chosen
+                    or _relay_pick(relayed, "progressive"))
             if pick:
                 return _relay_redirect(pick, safe_title, "audio/mp4")
-        else:
-            progressive = _relay_streamable(relayed, "progressive")
-            if progressive:
-                # one file with picture + sound: smallest surprise, no muxing
-                return _relay_redirect(progressive, safe_title, "video/mp4")
 
-            muxed = await loop.run_in_executor(None, _relay_muxed_file, relayed, safe_title)
+        # already has sound -> hand the browser straight to the Worker
+        if chosen and chosen.get("has_audio") and chosen.get("height"):
+            return _relay_redirect(chosen, safe_title, "video/mp4")
+
+        # video-only -> mux it with the best audio so it is never silent
+        if chosen and chosen.get("height"):
+            audio = _relay_pick(relayed, "audio")
+            muxed = await loop.run_in_executor(
+                None, _relay_muxed_file, relayed, safe_title, chosen, audio)
             if muxed:
                 return FileResponse(str(muxed), media_type="video/mp4",
                                     filename=_relay_ascii(safe_title, "mp4"))
-            video = _relay_streamable(relayed, "video")
-            if video:
-                return _relay_redirect(video, safe_title, "video/mp4")
+
+        # last resort: whatever plays
+        fallback = (_relay_streamable(relayed, "progressive")
+                    or _relay_streamable(relayed, "video"))
+        if fallback:
+            return _relay_redirect(fallback, safe_title, "video/mp4")
 
         return JSONResponse(
             {"success": False, "error": "YouTube refused every stream for this video."},
