@@ -1525,7 +1525,7 @@ def _relay_failure(exc: Exception) -> str:
 _RELAY_WINDOW = 1024 * 1024
 _RELAY_WINDOW_STEPS = (1024 * 1024, 512 * 1024, 256 * 1024,
                        64 * 1024, 16 * 1024)
-APP_REV = "pot-2"
+APP_REV = "pot-4"
 
 
 _grab_state: dict = {"checked": 0.0, "ready": False}
@@ -3279,6 +3279,7 @@ async def yt_test(url: str = Query(""), pot: int = Query(0),
         payload["elapsed"] = round(time.time() - started, 2)
         return payload
     if pot:
+        help_flag = bool(help)
         # Run the bundled provider script directly so a failing runtime is
         # visible instead of being swallowed by yt-dlp.
         def _pot_probe() -> dict:
@@ -3286,9 +3287,22 @@ async def yt_test(url: str = Query(""), pot: int = Query(0),
             env = dict(os.environ)
             env.setdefault("XDG_CACHE_HOME", "/tmp/gn_cache")
             out: dict = {"node": node, "cwd": str(POT_SCRIPT_HOME)}
+            if help_flag:
+                try:
+                    h = subprocess.run([node, "build/generate_once.js", "--help"], cwd=str(POT_SCRIPT_HOME),
+                                       capture_output=True, text=True, timeout=60, env=env)
+                    out["help"] = ((h.stdout or "") + (h.stderr or ""))[:2000]
+                except Exception as exc:  # noqa: BLE001
+                    out["help_error"] = f"{type(exc).__name__}: {str(exc)[:200]}"
+                return out
             try:
+                extra_args = (pa or "").split()
+                binding = _youtube_id(url) or "grabnova-probe"
+                if vd:
+                    extra_args = ["-v", vd, *extra_args]
+                out["args"] = ["-c", binding, *extra_args]
                 proc = subprocess.run(
-                    [node, "build/generate_once.js", "-c", "grabnova-probe"],
+                    [node, "build/generate_once.js", "-c", binding, *extra_args],
                     cwd=str(POT_SCRIPT_HOME), capture_output=True, text=True,
                     timeout=120, env=env)
                 out["returncode"] = proc.returncode
