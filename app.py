@@ -1519,7 +1519,9 @@ def _relay_failure(exc: Exception) -> str:
 # bytes=0- -> 403, bytes=0-10485759 -> 206, bytes=0-64641075 -> 403). So every
 # download is pulled as a chain of bounded windows.
 _RELAY_WINDOW = 10 * 1024 * 1024
-APP_REV = "win-5"
+_RELAY_WINDOW_STEPS = (10 * 1024 * 1024, 2 * 1024 * 1024, 512 * 1024,
+                       128 * 1024, 32 * 1024)
+APP_REV = "win-6"
 
 
 def _relay_open(media: str, client: Optional[str] = None,
@@ -1530,18 +1532,34 @@ def _relay_open(media: str, client: Optional[str] = None,
 
 
 def _relay_stream_windows(pick: dict, start: int = 0, total: Optional[int] = None):
-    """Yield one stream as a sequence of <=10 MB Range windows."""
+    """Yield one stream as a sequence of Range windows, adaptively sized.
+
+    googlevideo refuses a fetch per request, not per video: the same rung that
+    answers 206 for one Range answers 403 for the next, and the tolerated Range
+    size drifts. So every window is grabbed with the size that last worked, and
+    a 403 simply means "ask for less" (or "the URL is burnt" - then the caller
+    re-mints and starts over).
+    """
     media = _relay_decode(pick["format_id"])
     client = _relay_client_of(pick["format_id"])
     known = int(total or pick.get("filesize") or 0)
     pos = max(0, int(start))
+    step = 0
+    streak = 0
     while True:
-        end = pos + _RELAY_WINDOW - 1
+        if known and pos >= known:
+            return
+        end = pos + _RELAY_WINDOW_STEPS[step] - 1
         if known:
             end = min(end, known - 1)
-            if pos > end:
-                return
-        resp = _relay_open(media, client, f"bytes={pos}-{end}")
+        try:
+            resp = _relay_open(media, client, f"bytes={pos}-{end}")
+        except urllib.error.HTTPError as exc:  # noqa: PERF203
+            if exc.code in (403, 416) and step + 1 < len(_RELAY_WINDOW_STEPS):
+                step += 1
+                streak = 0
+                continue
+            raise
         got = 0
         try:
             match = re.match(r"bytes (\d+)-(\d+)/(\d+|\*)",
@@ -1559,9 +1577,15 @@ def _relay_stream_windows(pick: dict, start: int = 0, total: Optional[int] = Non
                 resp.close()
             except Exception:  # noqa: BLE001
                 pass
-        pos += got
-        if not got or (known and pos >= known):
+        if not got:
             return
+        pos += got
+        streak += 1
+        # Three clean windows in a row: try a bigger one again, so a stream that
+        # had to shrink down to small windows still finishes quickly.
+        if step and streak >= 3 and (not known or known - pos > _RELAY_WINDOW_STEPS[step - 1]):
+            step -= 1
+            streak = 0
 
 
 def _relay_pick(info: dict, want: str) -> Optional[dict]:
