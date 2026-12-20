@@ -1501,10 +1501,19 @@ def _relay_stream_url(media: str, client: Optional[str] = None) -> str:
     return url
 
 
-def _relay_open(media: str, client: Optional[str] = None):
-    req = urllib.request.Request(_relay_stream_url(media, client), headers={
-        "User-Agent": "GrabNova/1.0",
-    })
+def _relay_failure(exc: Exception) -> str:
+    """Short, log-safe description of a relay failure (status/message only)."""
+    code = getattr(exc, "code", None)
+    reason = getattr(exc, "reason", None)
+    text = str(reason or exc)[:120].replace("\n", " ")
+    return f"{type(exc).__name__}{f' {code}' if code else ''}: {text}"
+
+
+def _relay_open(media: str, client: Optional[str] = None, byte_range: str = "bytes=0-"):
+    # googlevideo answers 403 to a plain GET on adaptive streams; the same URL
+    # streams fine as soon as a Range header is present (verified live).
+    headers = {"User-Agent": "GrabNova/1.0", "Range": byte_range}
+    req = urllib.request.Request(_relay_stream_url(media, client), headers=headers)
     return urllib.request.urlopen(req, timeout=120)
 
 
@@ -1758,18 +1767,19 @@ async def _relay_pipe(pick: dict, filename: str, request, media_type: str = "vid
 
     def _open():
         req = urllib.request.Request(target, headers={"User-Agent": _STREAM_UA})
-        rng = request.headers.get("range")
-        if rng:
-            req.add_header("Range", rng)
+        # Without a Range header googlevideo refuses adaptive streams with 403.
+        req.add_header("Range", request.headers.get("range") or "bytes=0-")
         return urllib.request.urlopen(req, timeout=120)
 
     loop = asyncio.get_event_loop()
     try:
         upstream = await loop.run_in_executor(None, _open)
     except Exception as exc:  # noqa: BLE001
-        _log(f"yt: pipe failed: {type(exc).__name__}: {str(exc)[:120]}")
+        detail = _relay_failure(exc)
+        _log(f"yt: pipe failed: {detail}")
         return JSONResponse({"success": False,
-                             "error": "YouTube refused this stream - pick another quality."},
+                             "error": "YouTube refused this stream - pick another quality.",
+                             "detail": detail},
                             status_code=502)
 
     headers = {"Content-Disposition": _disposition(filename), "Cache-Control": "no-store",
@@ -1795,6 +1805,9 @@ async def _relay_pipe(pick: dict, filename: str, request, media_type: str = "vid
 
     return StreamingResponse(_pump(), media_type=ctype, headers=headers,
                              status_code=upstream.status)
+
+
+_yt_mux_error: str = ""
 
 
 def _yt_mux(info: dict, title: str, video: dict, audio: Optional[dict]) -> Optional[Path]:
@@ -1993,7 +2006,10 @@ def _relay_muxed_file(info: dict, safe_title: str, video: Optional[dict] = None,
     audio = audio or _relay_pick(info, "audio")
     if not video or not audio:
         return None
+    global _yt_mux_error
+    _yt_mux_error = ""
     if (video.get("filesize") or 0) + (audio.get("filesize") or 0) > 150 * 1024 * 1024:
+        _yt_mux_error = "too large to mux"
         _log("relay: too large to mux, will fall back")
         return None
     if not ffmpeg:
@@ -2019,10 +2035,12 @@ def _relay_muxed_file(info: dict, safe_title: str, video: Optional[dict] = None,
         cmd.append(str(out))
         proc = subprocess.run(cmd, capture_output=True, timeout=240)
         if proc.returncode != 0 or not out.exists():
+            _yt_mux_error = f"ffmpeg: {proc.stderr[:160]!r}"
             _log(f"relay: mux failed: {proc.stderr[:200]!r}")
             return None
         return out
     except Exception as exc:  # noqa: BLE001
+        _yt_mux_error = _relay_failure(exc)
         _log(f"relay: mux error: {type(exc).__name__}: {str(exc)[:150]}")
         return None
 
@@ -2748,6 +2766,8 @@ async def yt_test(url: str = Query(""), pot: int = Query(0),
                 except Exception:  # noqa: BLE001
                     pass
         payload["ok"] = bool((payload.get("dl") or {}).get("ok"))
+        if _yt_mux_error:
+            payload["mux_error"] = _yt_mux_error
         payload["elapsed"] = round(time.time() - started, 2)
         return payload
     if src == "extract":
