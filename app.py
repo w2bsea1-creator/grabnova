@@ -1525,7 +1525,7 @@ def _relay_failure(exc: Exception) -> str:
 _RELAY_WINDOW = 2 * 1024 * 1024
 _RELAY_WINDOW_STEPS = (2 * 1024 * 1024, 1024 * 1024, 512 * 1024,
                        128 * 1024, 32 * 1024)
-APP_REV = "grab-6"
+APP_REV = "grab-7"
 
 
 _grab_state: dict = {"checked": 0.0, "ready": False}
@@ -1548,7 +1548,8 @@ def _relay_grab_ready() -> bool:
     return ready
 
 
-def _relay_grab_url(video_url: str, media: str, client: Optional[str] = None) -> Optional[str]:
+def _relay_grab_url(video_url: str, media: str, client: Optional[str] = None,
+                    kind: str = "video", height: int = 0) -> Optional[str]:
     """Turn a pick into a /grab call: the video id plus the rung's itag."""
     vid = _youtube_id(video_url or "") or ""
     if not vid or not media:
@@ -1563,12 +1564,16 @@ def _relay_grab_url(video_url: str, media: str, client: Optional[str] = None) ->
     url = f"{GN_RELAY}/grab?u={quote(vid, safe='')}&itag={quote(itag, safe='')}"
     if client:
         url += f"&c={quote(client, safe='')}"
+    if kind:
+        url += f"&kind={quote(kind, safe='')}"
+    if height:
+        url += f"&h={int(height)}"
     return url
 
 
 def _relay_open(media: str, client: Optional[str] = None,
                 byte_range: str = f"bytes=0-{_RELAY_WINDOW - 1}",
-                video_url: str = ""):
+                video_url: str = "", kind: str = "video", height: int = 0):
     """Open a stream through the relay, preferring the one-shot /grab route.
 
     /stream replays a URL minted by an earlier request; /grab mints and streams
@@ -1577,7 +1582,7 @@ def _relay_open(media: str, client: Optional[str] = None,
     headers = {"User-Agent": "GrabNova/1.0", "Range": byte_range}
     target = None
     if _relay_grab_ready():
-        target = _relay_grab_url(video_url, media, client)
+        target = _relay_grab_url(video_url, media, client, kind, height)
     if not target:
         target = _relay_stream_url(media, client)
     req = urllib.request.Request(target, headers=headers)
@@ -1625,7 +1630,9 @@ def _relay_stream_windows(pick: dict, start: int = 0, total: Optional[int] = Non
         if known:
             end = min(end, known - 1)
         try:
-            resp = _relay_open(media, client, f"bytes={pos}-{end}", video_url)
+            resp = _relay_open(media, client, f"bytes={pos}-{end}", video_url,
+                               "audio" if not pick.get("height") else "video",
+                               int(pick.get("height") or 0))
         except urllib.error.HTTPError as exc:  # noqa: PERF203
             if exc.code in (403, 416) and step + 1 < len(_RELAY_WINDOW_STEPS):
                 step += 1

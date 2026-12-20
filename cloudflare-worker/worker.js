@@ -258,6 +258,8 @@ async function grab(request) {
   if (!vid) return json({ ok: false, error: "no youtube video id in ?u=" }, 400);
 
   const wantItag = Number(u.searchParams.get("itag") || 0) || 0;
+  const wantKind = (u.searchParams.get("kind") || "video").toLowerCase() === "audio" ? "audio" : "video";
+  const wantHeight = Number(u.searchParams.get("h") || 0) || 0;
   const wantClient = (u.searchParams.get("c") || "").toUpperCase();
   const name = u.searchParams.get("name") || "";
   const range = request.headers.get("range");
@@ -267,7 +269,7 @@ async function grab(request) {
     ? [CLIENTS.find((c) => c.name === wantClient), ...CLIENTS.filter((c) => c.name !== wantClient)].filter(Boolean)
     : CLIENTS;
 
-  for (let round = 0; round < 2; round++) {
+  for (let round = 0; round < 3; round++) {
     for (const client of order) {
       let data;
       try {
@@ -290,8 +292,17 @@ async function grab(request) {
       if (wantItag) {
         pick = raw.find((f) => Number(f.itag) === wantItag) || null;
         if (!pick) {
-          attempts.push({ client: client.name, missing_itag: wantItag });
-          continue;
+          // A different client may not carry that itag at all: take the closest
+          // equivalent (same kind, nearest height) instead of giving up.
+          const kind = wantKind; // "audio" | "video"
+          const pool = raw.filter((f) => (f.mimeType || "").startsWith(kind + "/"));
+          pick = pool.sort((a, b) => {
+            const da = Math.abs((a.height || 0) - wantHeight);
+            const db = Math.abs((b.height || 0) - wantHeight);
+            return da - db || (Number(b.contentLength) || 0) - (Number(a.contentLength) || 0);
+          })[0] || null;
+          attempts.push({ client: client.name, missing_itag: wantItag, took: pick?.itag ?? null });
+          if (!pick) continue;
         }
       } else {
         const progressive = raw.filter((f) => (f.mimeType || "").startsWith("video/") && f.audioQuality);
