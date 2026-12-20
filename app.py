@@ -2584,7 +2584,8 @@ async def yt_test(url: str = Query(""), pot: int = Query(0),
                   verbose: int = Query(0), nocookies: int = Query(0),
                   client: str = Query(""), warp: str = Query(""), src: str = Query(""),
                   fmt: str = Query(""), audio: int = Query(0),
-                  full: int = Query(0), pick: int = Query(0)):
+                  full: int = Query(0), pick: int = Query(0),
+                  rg: str = Query("")):
     """Public, read-only smoke test: does this deployment still hit the bot check?
 
     Example: /api/yt-test?url=https://www.youtube.com/shorts/UfmcxX3R9Q0
@@ -2671,7 +2672,7 @@ async def yt_test(url: str = Query(""), pot: int = Query(0),
             pick_opt = info["options"][idx]
             media = _relay_decode(pick_opt["format_id"])
             target = _relay_stream_url(media, _relay_client_of(pick_opt["format_id"]))
-            req = urllib.request.Request(target, headers={"Range": "bytes=0-2047",
+            req = urllib.request.Request(target, headers={"Range": rg or "bytes=0-2047",
                                                           "User-Agent": "GrabNova/test"})
             try:
                 with urllib.request.urlopen(req, timeout=60) as resp:
