@@ -1525,7 +1525,7 @@ def _relay_failure(exc: Exception) -> str:
 _RELAY_WINDOW = 1024 * 1024
 _RELAY_WINDOW_STEPS = (1024 * 1024, 512 * 1024, 256 * 1024,
                        64 * 1024, 16 * 1024)
-APP_REV = "grab-8"
+APP_REV = "pot-1"
 
 
 _grab_state: dict = {"checked": 0.0, "ready": False}
@@ -1548,6 +1548,52 @@ def _relay_grab_ready() -> bool:
     return ready
 
 
+_yt_pot_cache: dict = {}
+
+
+def _yt_pot(video_id: str) -> str:
+    """Mint a PO token for this video with the bundled provider (script mode).
+
+    A PO token is what stops YouTube from answering "Sign in to confirm you're
+    not a bot" and from capping every stream URL at about 1 MB.
+    """
+    if not video_id or _pot_mode() != "script" or not POT_SCRIPT_MAIN.exists():
+        return ""
+    hit = _yt_pot_cache.get(video_id)
+    if hit and hit[0] > time.time():
+        return hit[1]
+    node = _js_runtime().get("path") or "node"
+    env = dict(os.environ)
+    env.setdefault("XDG_CACHE_HOME", "/tmp/gn_cache")
+    try:
+        proc = subprocess.run([node, "build/generate_once.js", "-c", video_id],
+                              cwd=str(POT_SCRIPT_HOME), capture_output=True,
+                              text=True, timeout=90, env=env)
+    except Exception as exc:  # noqa: BLE001
+        _log(f"pot: generation failed: {type(exc).__name__}: {str(exc)[:120]}")
+        return ""
+    token = ""
+    for line in (proc.stdout or "").splitlines():
+        line = line.strip()
+        if line.startswith("{"):
+            try:
+                token = (json.loads(line) or {}).get("poToken") or ""
+            except Exception:  # noqa: BLE001
+                token = ""
+        elif len(line) > 80 and " " not in line:
+            token = line
+        if token:
+            break
+    if token:
+        if len(_yt_pot_cache) > 60:
+            _yt_pot_cache.clear()
+        _yt_pot_cache[video_id] = (time.time() + 1800, token)
+        _log(f"pot: minted for {video_id}")
+    else:
+        _log(f"pot: no token in output ({proc.returncode}): {(proc.stdout or '')[-120:]!r}")
+    return token
+
+
 def _relay_grab_url(video_url: str, media: str, client: Optional[str] = None,
                     kind: str = "video", height: int = 0) -> Optional[str]:
     """Turn a pick into a /grab call: the video id plus the rung's itag."""
@@ -1568,6 +1614,9 @@ def _relay_grab_url(video_url: str, media: str, client: Optional[str] = None,
         url += f"&kind={quote(kind, safe='')}"
     if height:
         url += f"&h={int(height)}"
+    token = _yt_pot(vid)
+    if token:
+        url += f"&pot={quote(token, safe='')}"
     return url
 
 
