@@ -1502,16 +1502,18 @@ def _relay_stream_url(media: str, client: Optional[str] = None) -> str:
     return url
 
 
-def _relay_failure(exc: Exception) -> str:
+def _relay_failure(exc: Exception, body_text: Optional[str] = None) -> str:
     """Short, log-safe description of a relay failure (status + upstream body)."""
     code = getattr(exc, "code", None)
     reason = getattr(exc, "reason", None)
     text = str(reason or exc)[:120].replace("\n", " ")
-    body = ""
-    try:
-        body = (exc.read() or b"")[:200].decode("utf-8", "replace").replace("\n", " ")
-    except Exception:  # noqa: BLE001
-        body = ""
+    body = (body_text or "").strip()
+    if not body:
+        try:
+            body = (exc.read() or b"")[:200].decode("utf-8", "replace")
+        except Exception:  # noqa: BLE001
+            body = ""
+    body = body.replace("\n", " ")[:600]
     return f"{type(exc).__name__}{f' {code}' if code else ''}: {text}{f' | {body}' if body else ''}"
 
 
@@ -1525,7 +1527,7 @@ def _relay_failure(exc: Exception) -> str:
 _RELAY_WINDOW = 1024 * 1024
 _RELAY_WINDOW_STEPS = (1024 * 1024, 512 * 1024, 256 * 1024,
                        64 * 1024, 16 * 1024)
-APP_REV = "pot-5"
+APP_REV = "pot-6"
 
 
 _grab_state: dict = {"checked": 0.0, "ready": False}
@@ -1774,7 +1776,10 @@ def _relay_pick(info: dict, want: str) -> Optional[dict]:
     if want == "progressive":
         return (sorted(progressive, key=lambda f: -(f.get("height") or 0)) or [None])[0]
     if want == "audio":
-        return (sorted(audio_only, key=lambda f: -(f.get("filesize") or 0)) or [None])[0]
+        # The Worker lists the original track first and the auto-dubbed ones
+        # after it; picking by size alone is how a video ends up in the wrong
+        # language, so keep its order.
+        return (audio_only or [None])[0]
     return (sorted(video_only, key=lambda f: -(f.get("height") or 0)) or [None])[0]
 
 
@@ -3065,13 +3070,21 @@ async def yt_test(url: str = Query(""), pot: int = Query(0),
                     out.update({"ok": True, "status": resp.status, "bytes": len(blob),
                                 "ctype": resp.headers.get("Content-Type"),
                                 "client": resp.headers.get("x-grabnova-client"),
+                                "served_itag": resp.headers.get("x-grabnova-itag"),
+                                "served_height": resp.headers.get("x-grabnova-height"),
+                                "pot_url": resp.headers.get("x-grabnova-pot-url"),
                                 "range": resp.headers.get("Content-Range")})
             except Exception as exc:  # noqa: BLE001
-                out.update({"ok": False, "error": _relay_failure(exc)})
-                body = getattr(exc, "read", None)
-                if body is not None:
+                raw = b""
+                try:
+                    raw = exc.read() or b""
+                except Exception:  # noqa: BLE001
+                    raw = b""
+                out.update({"ok": False,
+                            "error": _relay_failure(exc, raw.decode("utf-8", "replace"))})
+                if raw[:1] == b"{":
                     try:
-                        out["body"] = json.loads(exc.read().decode("utf-8", "replace"))
+                        out["body"] = json.loads(raw.decode("utf-8", "replace"))
                     except Exception:  # noqa: BLE001
                         pass
             out["seconds"] = round(time.time() - began, 2)

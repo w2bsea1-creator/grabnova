@@ -57,7 +57,7 @@ const CLIENTS = [
   },
 ];
 
-const VERSION = "9";
+const VERSION = "10";
 
 const CORS = {
   "access-control-allow-origin": "*",
@@ -88,16 +88,39 @@ function videoId(input) {
 }
 
 async function visitorData() {
+  // A visitor id is what a PO token is bound to, so both sides have to use the
+  // same string: the provider when minting, this Worker when playing.
+  const web = CLIENTS.find((c) => c.name === "WEB");
+  try {
+    const res = await fetch(
+      "https://www.youtube.com/youtubei/v1/visitor_id?key=AIzaSyA8eiZmM1FaDVjRy-df2KTyQ_vz_yYM39w&prettyPrint=false",
+      {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "user-agent": web.ua,
+          "x-youtube-client-name": web.id,
+          "x-youtube-client-version": web.ver,
+          origin: "https://www.youtube.com",
+        },
+        body: JSON.stringify({
+          context: { client: { clientName: "WEB", clientVersion: web.ver, hl: "en", gl: "US" } },
+        }),
+      }
+    );
+    const data = await res.json();
+    const vd = data?.visitorData || data?.responseContext?.visitorData || data?.responseContext?.mainAppWebResponseContext?.visitorData;
+    if (vd) return vd;
+  } catch (_) { /* fall through */ }
   try {
     const res = await fetch("https://www.youtube.com/sw.js_data", {
-      headers: { "user-agent": CLIENTS[2].ua },
+      headers: { "user-agent": web.ua },
     });
     const text = await res.text();
-    const body = JSON.parse(text.replace(/^\)\]\}'/, ""));
-    return body?.[0]?.[2]?.[0]?.[13] || null;
-  } catch (_) {
-    return null;
-  }
+    const hit = text.match(/Cgt[A-Za-z0-9_%=-]{20,}/);
+    if (hit) return hit[0];
+  } catch (_) { /* fall through */ }
+  return null;
 }
 
 async function player(vid, client, visitor, pot) {
@@ -156,8 +179,10 @@ function withPot(url, pot) {
 
 function label(f) {
   const size = f.contentLength ? `${(Number(f.contentLength) / 1048576).toFixed(1)} MB` : "";
+  const track = f.audioTrack || {};
+  const lang = track.audioIsDefault ? "" : (track.displayName || "");
   return [f.qualityLabel || (f.audioQuality ? "audio" : f.quality || ""),
-    f.mimeType?.split(";")[0]?.split("/")[1], size].filter(Boolean).join(" · ");
+    f.mimeType?.split(";")[0]?.split("/")[1], lang, size].filter(Boolean).join(" · ");
 }
 
 function encodeId(clientName, url) {
@@ -185,9 +210,19 @@ function collect(sd, clientName) {
   (sd.formats || []).filter((f) => f.url).forEach((f) => push(f, true));
   (sd.adaptiveFormats || []).filter((f) => f.mimeType?.startsWith("video/"))
     .sort((a, b) => (b.height || 0) - (a.height || 0)).slice(0, 12).forEach((f) => push(f, false));
-  (sd.adaptiveFormats || []).filter((f) => f.mimeType?.startsWith("audio/"))
+  // YouTube now ships auto-dubbed audio tracks next to the original one. Taking
+  // the first two audio formats is how a video ends up speaking a language
+  // nobody asked for, so the original/default track always comes first.
+  const audioRungs = (sd.adaptiveFormats || [])
+    .filter((f) => f.mimeType?.startsWith("audio/"))
     .filter((f) => f.mimeType?.includes("mp4") || f.mimeType?.includes("mpeg"))
-    .slice(0, 2).forEach((f) => push(f, true));
+    .sort((a, b) => {
+      const da = (a.audioTrack && a.audioTrack.audioIsDefault) ? 0 : 1;
+      const db = (b.audioTrack && b.audioTrack.audioIsDefault) ? 0 : 1;
+      return da - db || (Number(b.bitrate) || 0) - (Number(a.bitrate) || 0);
+    })
+    .slice(0, 2);
+  audioRungs.forEach((f) => push(f, true));
   const seen = new Set();
   return out.filter((f) => (seen.has(f.format_id) ? false : seen.add(f.format_id)));
 }
@@ -341,6 +376,14 @@ async function grab(request) {
             const db = Math.abs((b.height || 0) - wantHeight);
             return da - db || (Number(b.contentLength) || 0) - (Number(a.contentLength) || 0);
           })[0] || null;
+          // A 360p stream is not a substitute for the 1080p the page promised, so
+          // a rung that is far off the requested height loses to the next client.
+          if (kind === "video" && wantHeight && pick
+              && Math.abs((pick.height || 0) - wantHeight) > 200) {
+            attempts.push({ client: client.name, missing_itag: wantItag,
+                            took: pick.itag, too_low: pick.height || 0 });
+            continue;
+          }
           attempts.push({ client: client.name, missing_itag: wantItag, took: pick?.itag ?? null });
           if (!pick) continue;
         }
@@ -378,6 +421,9 @@ async function grab(request) {
         out.set("content-type", (pick.mimeType || "application/octet-stream").split(";")[0]);
         out.set("x-grabnova-client", client.name);
         out.set("x-grabnova-itag", String(pick.itag || ""));
+        if (pick.height) out.set("x-grabnova-height", String(pick.height));
+        out.set("x-grabnova-pot-url",
+          /[?&]pot=/.test(media) ? (pot ? "token" : "upstream") : "none");
         for (const k of ["content-length", "content-range", "accept-ranges"]) {
           const v = upstream.headers.get(k);
           if (v) out.set(k, v);
