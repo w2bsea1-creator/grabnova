@@ -1522,7 +1522,7 @@ def _relay_failure(exc: Exception) -> str:
 _RELAY_WINDOW = 10 * 1024 * 1024
 _RELAY_WINDOW_STEPS = (10 * 1024 * 1024, 2 * 1024 * 1024, 512 * 1024,
                        128 * 1024, 32 * 1024)
-APP_REV = "grab-2"
+APP_REV = "grab-3"
 
 
 _grab_state: dict = {"checked": 0.0, "ready": False}
@@ -2938,6 +2938,37 @@ async def yt_test(url: str = Query(""), pot: int = Query(0),
             finally:
                 pass
         payload["relaystream"] = await asyncio.get_event_loop().run_in_executor(None, _rs)
+        payload["elapsed"] = round(time.time() - started, 2)
+        return payload
+    if src == "grab":
+        # Raw look at the Worker's one-shot /grab route (mint + fetch together).
+        def _gr():
+            began = time.time()
+            itag = (rg or "").strip()
+            if not itag:
+                got = _yt_info(url)
+                if not got:
+                    return {"ok": False, "error": "reply info failed"}
+                option = _relay_pick(got, "audio") if audio else _relay_pick(got, "video")
+                decoded = _relay_decode(option["format_id"]) or ""
+                itag = (urllib.parse.parse_qs(urllib.parse.urlsplit(decoded).query).get("itag") or [""])[0]
+            vid = _youtube_id(url) or ""
+            target = f"{GN_RELAY}/grab?u={quote(vid, safe='')}&itag={quote(itag, safe='')}"
+            req = urllib.request.Request(target, headers={"User-Agent": _STREAM_UA,
+                                                          "Range": "bytes=0-1048575"})
+            out = {"itag": itag, "grab_ready": _relay_grab_ready()}
+            try:
+                with urllib.request.urlopen(req, timeout=60) as resp:
+                    blob = resp.read(262144)
+                    out.update({"ok": True, "status": resp.status, "bytes": len(blob),
+                                "ctype": resp.headers.get("Content-Type"),
+                                "client": resp.headers.get("x-grabnova-client"),
+                                "range": resp.headers.get("Content-Range")})
+            except Exception as exc:  # noqa: BLE001
+                out.update({"ok": False, "error": _relay_failure(exc)})
+            out["seconds"] = round(time.time() - began, 2)
+            return out
+        payload["grab"] = await asyncio.get_event_loop().run_in_executor(None, _gr)
         payload["elapsed"] = round(time.time() - started, 2)
         return payload
     if src == "bytestream":
