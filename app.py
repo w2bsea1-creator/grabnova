@@ -2650,7 +2650,9 @@ async def yt_test(url: str = Query(""), pot: int = Query(0),
         # Runs the exact code path the page's Download button hits, then reports
         # what it produced (status, name, first bytes) instead of a file.
         class _Req:
-            headers = {"range": "bytes=0-1023"}
+            # A Range probe keeps the light check cheap; a full run must ask for
+            # the whole body or upstream honours the range and stops at 1 KB.
+            headers = {} if full else {"range": "bytes=0-1023"}
 
         def _run():
             loop = asyncio.new_event_loop()
