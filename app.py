@@ -1622,10 +1622,14 @@ async def _relay_stream_response(pick: dict, name: str, request,
         "Content-Disposition": f'attachment; filename="{filename}"',
         "Cache-Control": "no-store",
     }
-    for key in ("Content-Length", "Content-Range", "Accept-Ranges"):
+    for key in ("Content-Range", "Accept-Ranges"):
         value = upstream.headers.get(key)
         if value:
             headers[key] = value
+    headers.setdefault("Accept-Ranges", "bytes")
+    # Content-Length is deliberately not forwarded: if the upstream connection
+    # ends early a stale length makes the browser report a broken download.
+    headers["X-GrabNova-Source"] = "relay"
     ctype = upstream.headers.get("Content-Type") or media_type
 
     def _pump():
@@ -1651,10 +1655,12 @@ def _relay_fits(pick: dict, audio: Optional[dict], cap_mb: int = 150) -> bool:
 
 
 def _relay_fittable_video(info: dict, audio: Optional[dict], cap_mb: int = 150) -> Optional[dict]:
-    """Tallest video-only rung whose size plus the audio track still fits."""
+    """Tallest video-only rung (mp4/H.264 first) whose size plus audio fits."""
     formats = info.get("options") or info.get("formats") or []
     pool = [f for f in formats if f.get("height") and not f.get("has_audio")]
-    for cand in sorted(pool, key=lambda f: -(f.get("height") or 0)):
+    # H.264 in mp4 muxes cleanly; VP9 does not, so only use webm when nothing else fits.
+    pool.sort(key=lambda f: (0 if (f.get("ext") == "mp4") else 1, -(f.get("height") or 0)))
+    for cand in pool:
         if _relay_fits(cand, audio, cap_mb):
             return cand
     return None
@@ -1678,14 +1684,20 @@ def _relay_muxed_file(info: dict, safe_title: str, video: Optional[dict] = None,
     work = Path(tempfile.mkdtemp(prefix="gnmux-"))
     vpath = work / "v.bin"
     apath = work / "a.bin"
-    out = work / f"{safe_title}.mp4"
+    # VP9 in an mp4 container plays as green garbage in most players, so a webm
+    # source is muxed into .mkv instead (VP9 + AAC is legal there).
+    container = "mp4" if (video.get("ext") == "mp4") else "mkv"
+    out = work / f"{safe_title}.{container}"
     try:
         for target, opt in ((vpath, video), (apath, audio)):
             media = _relay_decode(opt["format_id"])
             with _relay_open(media, _relay_client_of(opt["format_id"])) as resp, open(target, "wb") as fh:
                 shutil.copyfileobj(resp, fh, 262144)
         cmd = [ffmpeg, "-y", "-loglevel", "error", "-i", str(vpath), "-i", str(apath),
-               "-c", "copy", "-movflags", "+faststart", str(out)]
+               "-c", "copy", "-map", "0:v:0", "-map", "1:a:0"]
+        if container == "mp4":
+            cmd += ["-movflags", "+faststart"]
+        cmd.append(str(out))
         proc = subprocess.run(cmd, capture_output=True, timeout=240)
         if proc.returncode != 0 or not out.exists():
             _log(f"relay: mux failed: {proc.stderr[:200]!r}")
@@ -2053,13 +2065,17 @@ async def download_video(
         # video-only -> mux it with the best audio so it is never silent
         if chosen and chosen.get("height"):
             audio = _relay_pick(relayed, "audio")
+            # Keep the exact pick when it fits (webm simply becomes .mkv instead of
+            # a broken .mp4); only descend quality when the size is impossible.
             muxable = chosen if _relay_fits(chosen, audio) else _relay_fittable_video(relayed, audio)
             if muxable:
                 muxed = await loop.run_in_executor(
                     None, _relay_muxed_file, relayed, safe_title, muxable, audio)
                 if muxed:
-                    return FileResponse(str(muxed), media_type="video/mp4",
-                                        filename=_relay_ascii(safe_title, "mp4"))
+                    suffix = muxed.suffix.lstrip(".") or "mp4"
+                    ctype = "video/mp4" if suffix == "mp4" else "video/x-matroska"
+                    return FileResponse(str(muxed), media_type=ctype,
+                                        filename=_relay_ascii(safe_title, suffix))
 
         # last resort: whatever plays
         fallback = (_relay_streamable(relayed, "progressive")
@@ -2382,9 +2398,10 @@ async def yt_test(url: str = Query(""), pot: int = Query(0),
             chosen = _relay_pick(info, "progressive") or _relay_pick(info, "video")
             fits = bool(chosen and _relay_fits(chosen, audio_pick))
             return {"ok": bool(video or progressive), "client": info.get("_client"),
-                    "route": ("redirect" if (progressive or (chosen and chosen.get("has_audio")))
-                              else "mux" if fits else "fittable-mux"
-                              if _relay_fittable_video(info, audio_pick) else "video-only"),
+                    "route": ("stream" if (progressive or (chosen and chosen.get("has_audio")))
+                              else "mux-" + (chosen or {}).get("ext", "?")
+                              if fits else "mux-fittable" if _relay_fittable_video(info, audio_pick)
+                              else "video-only"),
                     "video": (video or {}).get("quality"),
                     "audio": (audio or {}).get("quality"),
                     "progressive": (progressive or {}).get("quality"),
