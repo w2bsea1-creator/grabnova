@@ -1509,12 +1509,53 @@ def _relay_failure(exc: Exception) -> str:
     return f"{type(exc).__name__}{f' {code}' if code else ''}: {text}"
 
 
-def _relay_open(media: str, client: Optional[str] = None, byte_range: str = "bytes=0-"):
-    # googlevideo answers 403 to a plain GET on adaptive streams; the same URL
-    # streams fine as soon as a Range header is present (verified live).
+# googlevideo refuses adaptive downloads with 403 unless the request carries a
+# Range header - and it refuses ranges much bigger than 10 MB too (verified live:
+# bytes=0- -> 403, bytes=0-10485759 -> 206, bytes=0-64641075 -> 403). So every
+# download is pulled as a chain of bounded windows.
+_RELAY_WINDOW = 10 * 1024 * 1024
+
+
+def _relay_open(media: str, client: Optional[str] = None,
+                byte_range: str = f"bytes=0-{_RELAY_WINDOW - 1}"):
     headers = {"User-Agent": "GrabNova/1.0", "Range": byte_range}
     req = urllib.request.Request(_relay_stream_url(media, client), headers=headers)
     return urllib.request.urlopen(req, timeout=120)
+
+
+def _relay_stream_windows(pick: dict, start: int = 0, total: Optional[int] = None):
+    """Yield one stream as a sequence of <=10 MB Range windows."""
+    media = _relay_decode(pick["format_id"])
+    client = _relay_client_of(pick["format_id"])
+    known = int(total or pick.get("filesize") or 0)
+    pos = max(0, int(start))
+    while True:
+        end = pos + _RELAY_WINDOW - 1
+        if known:
+            end = min(end, known - 1)
+            if pos > end:
+                return
+        resp = _relay_open(media, client, f"bytes={pos}-{end}")
+        got = 0
+        try:
+            match = re.match(r"bytes (\d+)-(\d+)/(\d+|\*)",
+                             resp.headers.get("Content-Range") or "")
+            if match and match.group(3).isdigit():
+                known = int(match.group(3))
+            while True:
+                chunk = resp.read(262144)
+                if not chunk:
+                    break
+                got += len(chunk)
+                yield chunk
+        finally:
+            try:
+                resp.close()
+            except Exception:  # noqa: BLE001
+                pass
+        pos += got
+        if not got or (known and pos >= known):
+            return
 
 
 def _relay_pick(info: dict, want: str) -> Optional[dict]:
@@ -1760,20 +1801,24 @@ def _yt_payload(url: str, info: dict) -> dict:
 
 
 async def _relay_pipe(pick: dict, filename: str, request, media_type: str = "video/mp4"):
-    """Same-origin byte pipe from the Worker, correct name + extension."""
-    media = _relay_decode(pick["format_id"])
-    target = _relay_stream_url(media, _relay_client_of(pick["format_id"]))
-    target += f"&name={quote(_relay_ascii(filename, 'bin'), safe='')}"
+    """Same-origin byte pipe from the Worker, correct name + extension.
 
-    def _open():
-        req = urllib.request.Request(target, headers={"User-Agent": _STREAM_UA})
-        # Without a Range header googlevideo refuses adaptive streams with 403.
-        req.add_header("Range", request.headers.get("range") or "bytes=0-")
-        return urllib.request.urlopen(req, timeout=120)
+    The stream is pulled in bounded windows (see _RELAY_WINDOW) because a single
+    large Range request is refused upstream. One window is read up front so a
+    refused stream still becomes an honest JSON error, not a broken file.
+    """
+    start = 0
+    match = re.match(r"bytes=(\d+)-", request.headers.get("range") or "")
+    if match:
+        start = int(match.group(1))
+    windows = _relay_stream_windows(pick, start, pick.get("filesize"))
 
     loop = asyncio.get_event_loop()
     try:
-        upstream = await loop.run_in_executor(None, _open)
+        first = await loop.run_in_executor(None, next, windows)
+    except StopIteration:
+        return JSONResponse({"success": False, "error": "This stream is empty."},
+                            status_code=502)
     except Exception as exc:  # noqa: BLE001
         detail = _relay_failure(exc)
         _log(f"yt: pipe failed: {detail}")
@@ -1784,27 +1829,22 @@ async def _relay_pipe(pick: dict, filename: str, request, media_type: str = "vid
 
     headers = {"Content-Disposition": _disposition(filename), "Cache-Control": "no-store",
                "Accept-Ranges": "bytes"}
-    for key in ("Content-Range", "Accept-Ranges"):
-        value = upstream.headers.get(key)
-        if value:
-            headers[key] = value
-    ctype = upstream.headers.get("Content-Type") or media_type
+    ctype = "video/mp4" if media_type == "video/mp4" and (pick.get("ext") or "mp4") == "mp4" \
+        else ("video/webm" if (pick.get("ext") or "") == "webm" else media_type)
 
     def _pump():
         try:
-            while True:
-                chunk = upstream.read(262144)
-                if not chunk:
-                    break
+            yield first
+            for chunk in windows:
                 yield chunk
         finally:
             try:
-                upstream.close()
+                windows.close()
             except Exception:  # noqa: BLE001
                 pass
 
     return StreamingResponse(_pump(), media_type=ctype, headers=headers,
-                             status_code=upstream.status)
+                             status_code=206 if start else 200)
 
 
 _yt_mux_error: str = ""
@@ -2025,9 +2065,9 @@ def _relay_muxed_file(info: dict, safe_title: str, video: Optional[dict] = None,
     out = work / f"{safe_title}.{container}"
     try:
         for target, opt in ((vpath, video), (apath, audio)):
-            media = _relay_decode(opt["format_id"])
-            with _relay_open(media, _relay_client_of(opt["format_id"])) as resp, open(target, "wb") as fh:
-                shutil.copyfileobj(resp, fh, 262144)
+            with open(target, "wb") as fh:
+                for chunk in _relay_stream_windows(opt):
+                    fh.write(chunk)
         cmd = [ffmpeg, "-y", "-loglevel", "error", "-i", str(vpath), "-i", str(apath),
                "-c", "copy", "-map", "0:v:0", "-map", "1:a:0"]
         if container == "mp4":
