@@ -1429,15 +1429,31 @@ def _relay_client_of(format_id: str) -> Optional[str]:
 
 def _relay_info(url: str) -> Optional[dict]:
     """Ask the relay worker for formats. Returns a UI payload or None."""
+    global _relay_reason
+    _relay_reason = ""
     if not _relay_enabled():
         return None
-    try:
-        data = _http_json(f"{GN_RELAY}/info?u={quote(url, safe='')}", timeout=25)
-    except Exception as exc:  # noqa: BLE001
-        _log(f"relay: info failed: {type(exc).__name__}: {str(exc)[:120]}")
-        return None
-    if not data or not data.get("ok"):
-        _log(f"relay: {data.get('error') if isinstance(data, dict) else 'no data'}")
+
+    data = None
+    for attempt in range(3):
+        try:
+            data = _http_json(f"{GN_RELAY}/info?u={quote(url, safe='')}", timeout=25)
+        except Exception as exc:  # noqa: BLE001
+            _log(f"relay: info attempt {attempt + 1} failed: {type(exc).__name__}: {str(exc)[:100]}")
+            data = None
+        if isinstance(data, dict) and data.get("ok"):
+            break
+        if isinstance(data, dict) and data.get("attempts"):
+            statuses = {(a or {}).get("playability") for a in data["attempts"] if isinstance(a, dict)}
+            if statuses and statuses <= {"ERROR", "UNPLAYABLE"}:
+                _relay_reason = "unavailable"
+                _log("relay: video unavailable")
+                return None
+        data = None
+        time.sleep(0.4)
+
+    if not data:
+        _log("relay: info gave up")
         return None
 
     raw = list(data.get("formats") or [])
@@ -1468,6 +1484,7 @@ def _relay_info(url: str) -> Optional[dict]:
 
     return {
         "success": True,
+        "_client": data.get("client"),
         "title": data.get("title") or "Video",
         "thumbnail": data.get("thumbnail"),
         "duration": duration_str,
@@ -1511,6 +1528,69 @@ def _relay_pick(info: dict, want: str) -> Optional[dict]:
     if want == "audio":
         return (sorted(audio_only, key=lambda f: -(f.get("filesize") or 0)) or [None])[0]
     return (sorted(video_only, key=lambda f: -(f.get("height") or 0)) or [None])[0]
+
+
+_relay_probe_cache: dict = {}
+_relay_reason: str = ""
+
+
+def _relay_ascii(name: str, ext: str) -> str:
+    """Header-safe filename: browsers choke on emoji in Content-Disposition."""
+    base = re.sub(r"[^A-Za-z0-9 ._-]+", "_", (name or "video")).strip(" ._") or "video"
+    base = re.sub(r"_+", "_", base)[:80]
+    return f"{base}.{ext}"
+
+
+def _relay_probe(format_id: str) -> bool:
+    """Ask for one byte through the relay before trusting a format."""
+    cached = _relay_probe_cache.get(format_id)
+    if cached is not None:
+        return cached
+    media = _relay_decode(format_id)
+    ok = False
+    if media:
+        try:
+            req = urllib.request.Request(
+                _relay_stream_url(media, _relay_client_of(format_id)),
+                headers={"Range": "bytes=0-1", "User-Agent": "GrabNova/probe"})
+            with urllib.request.urlopen(req, timeout=15) as resp:
+                ok = resp.status in (200, 206) and bool(resp.read(2))
+        except Exception:  # noqa: BLE001
+            ok = False
+    if len(_relay_probe_cache) > 400:
+        _relay_probe_cache.clear()
+    _relay_probe_cache[format_id] = ok
+    return ok
+
+
+def _relay_streamable(info: dict, want: str, limit: int = 4) -> Optional[dict]:
+    """First candidate of this kind that provably streams."""
+    formats = info.get("formats") or []
+    if want == "audio":
+        pool = [f for f in formats if f.get("has_audio") and not f.get("height")]
+        pool.sort(key=lambda f: -(f.get("filesize") or 0))
+    elif want == "progressive":
+        pool = [f for f in formats if f.get("has_audio") and f.get("height")]
+        pool.sort(key=lambda f: -(f.get("height") or 0))
+    else:
+        pool = [f for f in formats if not f.get("has_audio") and f.get("height")]
+        pool.sort(key=lambda f: -(f.get("height") or 0))
+
+    for cand in pool[:limit]:
+        if _relay_probe(cand["format_id"]):
+            return cand
+    for cand in pool[limit:limit * 2]:
+        if _relay_probe(cand["format_id"]):
+            return cand
+    return None
+
+
+def _relay_redirect(pick: dict, name: str, media_type: str = "") -> RedirectResponse:
+    """Hand the browser straight to the Worker: no Vercel size limit, Range works."""
+    media = _relay_decode(pick["format_id"])
+    target = _relay_stream_url(media, _relay_client_of(pick["format_id"]))
+    target += f"&name={quote(_relay_ascii(name, pick.get('ext') or 'mp4'), safe='')}"
+    return RedirectResponse(target, status_code=302)
 
 
 def _relay_muxed_file(info: dict, safe_title: str) -> Optional[Path]:
@@ -1784,6 +1864,13 @@ async def extract_api(request: Request, payload: ExtractReq):
                 if tokens:
                     _set_auth_cookies(resp, tokens)
                 return resp
+            if _relay_reason == "unavailable":
+                return JSONResponse(
+                    {"success": False,
+                     "error": "This YouTube video is unavailable (removed, private or "
+                              "region-locked)."},
+                    status_code=404,
+                    headers={})
         if bot and _relay_enabled():
             try:
                 relayed = await asyncio.get_event_loop().run_in_executor(None, _relay_info, url)
@@ -1863,117 +1950,49 @@ async def download_video(
         # Browser navigation (anchor click) -> redirect to login
         return RedirectResponse(url="/login?next=/", status_code=302)
     safe_title = sanitize_filename(title or "video")
-    if format_id and str(format_id).startswith("relay:") and _relay_enabled():
-        media = _relay_decode(format_id)
-        if not media:
-            return JSONResponse({"success": False, "error": "Bad relay format id."}, status_code=400)
-        # relay streams audio-only picks as m4a/webm already; don't pretend it's mp3
-        ext = "m4a" if is_audio else "mp4"
-
-        def _relay_stream():
-            name = f"{safe_title}.{ext}"
-            target = _relay_stream_url(media, _relay_client_of(format_id))
-            target += f"&name={quote(name, safe='')}"
-            req = urllib.request.Request(target, headers={
-                "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
-                              "(KHTML, like Gecko) Chrome/131.0 Safari/537.36",
-            })
-            if request.headers.get("range"):
-                req.add_header("Range", request.headers["range"])
-            return urllib.request.urlopen(req, timeout=120)
-
-        try:
-            upstream = await asyncio.get_event_loop().run_in_executor(None, _relay_stream)
-        except Exception as exc:  # noqa: BLE001
-            return JSONResponse({"success": False, "error": f"Relay failed: {exc}"[:300]},
-                                status_code=502)
-
-        def _pump():
-            while True:
-                chunk = upstream.read(262144)
-                if not chunk:
-                    break
-                yield chunk
-            upstream.close()
-
-        headers = {"Content-Disposition": f'attachment; filename="{safe_title}.{ext}"'}
-        for key in ("Content-Type", "Content-Length", "Content-Range", "Accept-Ranges"):
-            value = upstream.headers.get(key)
-            if value:
-                headers[key] = value
-        return StreamingResponse(_pump(), media_type=headers.pop("Content-Type", "application/octet-stream"),
-                                 headers=headers, status_code=200)
     if (_relay_enabled() and _is_youtube_url(url)
-            and str(format_id) in ("best", "bestaudio")):
-        # The UI's own "Best"/"Audio" buttons: YouTube refuses this IP, so build the
-        # file through the relay instead of yt-dlp. Video-only rungs are muxed with
-        # the best audio track so the result is never silently mute.
-        relayed = await asyncio.get_event_loop().run_in_executor(None, _relay_info, url)
-        if relayed:
-            want_audio = bool(is_audio) or str(format_id) == "bestaudio"
-            if want_audio:
-                pick = _relay_pick(relayed, "audio") or _relay_pick(relayed, "progressive")
-                if pick:
-                    media = _relay_decode(pick["format_id"])
-                    try:
-                        upstream = await asyncio.get_event_loop().run_in_executor(
-                            None, _relay_open, media, _relay_client_of(pick["format_id"]))
-                    except Exception as exc:  # noqa: BLE001
-                        _log(f"relay: audio open failed: {exc}")
-                        upstream = None
-                    if upstream is not None:
-                        ext = "m4a" if pick.get("ext") in (None, "mp4") else pick.get("ext")
-                        headers = {"Content-Disposition":
-                                   f'attachment; filename="{safe_title}.{ext}"'}
-                        for key in ("Content-Type", "Content-Length"):
-                            value = upstream.headers.get(key)
-                            if value:
-                                headers[key] = value
-                        headers.setdefault("Content-Type", "audio/mp4")
-                        headers["Content-Type"] = "audio/mp4"
+            and (str(format_id).startswith("relay:") or str(format_id) in ("best", "bestaudio"))):
+        loop = asyncio.get_event_loop()
+        want_audio = bool(is_audio) or str(format_id) == "bestaudio"
 
-                        def _pump_audio():
-                            while True:
-                                chunk = upstream.read(262144)
-                                if not chunk:
-                                    break
-                                yield chunk
-                            upstream.close()
+        # 1. the exact format the user picked, if it is a relay format and it plays
+        if str(format_id).startswith("relay:") and _relay_probe(str(format_id)):
+            ext = "m4a" if want_audio else ("mp4" if not is_audio else "mp3")
+            pick = {"format_id": str(format_id), "ext": ext}
+            return _relay_redirect(pick, safe_title)
 
-                        return StreamingResponse(_pump_audio(), headers=headers, media_type="audio/mp4")
-            else:
-                muxed = await asyncio.get_event_loop().run_in_executor(
-                    None, _relay_muxed_file, relayed, safe_title)
-                if muxed:
-                    return FileResponse(str(muxed), media_type="video/mp4",
-                                        filename=f"{safe_title}.mp4")
-                pick = _relay_pick(relayed, "progressive")
-                if pick:
-                    media = _relay_decode(pick["format_id"])
-                    try:
-                        upstream = await asyncio.get_event_loop().run_in_executor(
-                            None, _relay_open, media, _relay_client_of(pick["format_id"]))
-                    except Exception as exc:  # noqa: BLE001
-                        _log(f"relay: progressive open failed: {exc}")
-                        upstream = None
-                    if upstream is not None:
-                        headers = {"Content-Disposition":
-                                   f'attachment; filename="{safe_title}.mp4"'}
-                        for key in ("Content-Type", "Content-Length"):
-                            value = upstream.headers.get(key)
-                            if value:
-                                headers[key] = value
-                        headers["Content-Type"] = "video/mp4"
+        # 2. otherwise resolve something that provably plays
+        relayed = await loop.run_in_executor(None, _relay_info, url)
+        if not relayed:
+            return JSONResponse(
+                {"success": False,
+                 "error": "This YouTube video is unavailable (removed, private or "
+                          "region-locked)." if _relay_reason == "unavailable"
+                          else "YouTube relay is busy right now - please try again."},
+                status_code=502)
 
-                        def _pump_video():
-                            while True:
-                                chunk = upstream.read(262144)
-                                if not chunk:
-                                    break
-                                yield chunk
-                            upstream.close()
+        if want_audio:
+            pick = (_relay_streamable(relayed, "audio")
+                    or _relay_streamable(relayed, "progressive"))
+            if pick:
+                return _relay_redirect(pick, safe_title, "audio/mp4")
+        else:
+            progressive = _relay_streamable(relayed, "progressive")
+            if progressive:
+                # one file with picture + sound: smallest surprise, no muxing
+                return _relay_redirect(progressive, safe_title, "video/mp4")
 
-                        return StreamingResponse(_pump_video(), headers=headers, media_type="video/mp4")
+            muxed = await loop.run_in_executor(None, _relay_muxed_file, relayed, safe_title)
+            if muxed:
+                return FileResponse(str(muxed), media_type="video/mp4",
+                                    filename=_relay_ascii(safe_title, "mp4"))
+            video = _relay_streamable(relayed, "video")
+            if video:
+                return _relay_redirect(video, safe_title, "video/mp4")
+
+        return JSONResponse(
+            {"success": False, "error": "YouTube refused every stream for this video."},
+            status_code=502)
 
     if format_id and str(format_id).startswith("http"):
         # mirror fallback handed us a ready stream URL - proxy it, no yt-dlp needed
@@ -2272,6 +2291,22 @@ async def yt_test(url: str = Query(""), pot: int = Query(0),
             finally:
                 pass
         payload["relaystream"] = await asyncio.get_event_loop().run_in_executor(None, _rs)
+        payload["elapsed"] = round(time.time() - started, 2)
+        return payload
+    if src == "relayresolve":
+        def _rr():
+            info = _relay_info(url)
+            if not info:
+                return {"ok": False, "reason": _relay_reason or "relay failed"}
+            video = _relay_streamable(info, "video")
+            audio = _relay_streamable(info, "audio")
+            progressive = _relay_streamable(info, "progressive")
+            return {"ok": bool(video or progressive), "client": info.get("_client"),
+                    "video": (video or {}).get("quality"),
+                    "audio": (audio or {}).get("quality"),
+                    "progressive": (progressive or {}).get("quality"),
+                    "options": len(info["options"])}
+        payload["relayresolve"] = await asyncio.get_event_loop().run_in_executor(None, _rr)
         payload["elapsed"] = round(time.time() - started, 2)
         return payload
     if src == "proxy":
