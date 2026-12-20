@@ -341,9 +341,13 @@ async function grab(request) {
   // token to IOS/ANDROID_VR makes them answer "invalid po token" and loses the
   // one client that does serve the first megabyte.
   const acceptsPot = new Set(POT_CLIENTS);
+  // Order that actually serves: the token-aware clients first, then the phone
+  // clients that ignore tokens, and the embedded player last because it answers
+  // "This video is unavailable" for anything with embedding disabled.
+  const SERVE_ORDER = ["TVHTML5", "MWEB", "WEB", "IOS", "ANDROID_VR",
+                       "TVHTML5_SIMPLY_EMBEDDED_PLAYER", "WEB_EMBEDDED_PLAYER"];
   const base = pot
-    ? [...POT_CLIENTS.map((n) => CLIENTS.find((c) => c.name === n)).filter(Boolean),
-       ...CLIENTS.filter((c) => !POT_CLIENTS.includes(c.name))]
+    ? SERVE_ORDER.map((n) => CLIENTS.find((c) => c.name === n)).filter(Boolean)
     : CLIENTS;
   const order = wantClient
     ? [CLIENTS.find((c) => c.name === wantClient), ...base.filter((c) => c.name !== wantClient)].filter(Boolean)
