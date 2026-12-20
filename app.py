@@ -1585,12 +1585,64 @@ def _relay_streamable(info: dict, want: str, limit: int = 4) -> Optional[dict]:
     return None
 
 
-def _relay_redirect(pick: dict, name: str, media_type: str = "") -> RedirectResponse:
-    """Hand the browser straight to the Worker: no Vercel size limit, Range works."""
+_STREAM_UA = ("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
+              "(KHTML, like Gecko) Chrome/131.0 Safari/537.36")
+
+
+async def _relay_stream_response(pick: dict, name: str, request,
+                                 media_type: str = "application/octet-stream"):
+    """Stream the Worker's bytes through our own origin.
+
+    A 302 to workers.dev looks like an opaque redirect to the page's fetch(), which
+    surfaced as "Please log in again", so keep the download same-origin and only
+    take the filename from here (ASCII-safe, because the header is latin-1).
+    """
     media = _relay_decode(pick["format_id"])
+    filename = _relay_ascii(name, pick.get("ext") or "mp4")
     target = _relay_stream_url(media, _relay_client_of(pick["format_id"]))
-    target += f"&name={quote(_relay_ascii(name, pick.get('ext') or 'mp4'), safe='')}"
-    return RedirectResponse(target, status_code=302)
+    target += f"&name={quote(filename, safe='')}"
+
+    def _open():
+        req = urllib.request.Request(target, headers={"User-Agent": _STREAM_UA})
+        rng = request.headers.get("range")
+        if rng:
+            req.add_header("Range", rng)
+        return urllib.request.urlopen(req, timeout=120)
+
+    loop = asyncio.get_event_loop()
+    try:
+        upstream = await loop.run_in_executor(None, _open)
+    except Exception as exc:  # noqa: BLE001
+        _log(f"relay: stream failed: {type(exc).__name__}: {str(exc)[:120]}")
+        return JSONResponse({"success": False,
+                             "error": "YouTube refused this stream - try another quality."},
+                            status_code=502)
+
+    headers = {
+        "Content-Disposition": f'attachment; filename="{filename}"',
+        "Cache-Control": "no-store",
+    }
+    for key in ("Content-Length", "Content-Range", "Accept-Ranges"):
+        value = upstream.headers.get(key)
+        if value:
+            headers[key] = value
+    ctype = upstream.headers.get("Content-Type") or media_type
+
+    def _pump():
+        try:
+            while True:
+                chunk = upstream.read(262144)
+                if not chunk:
+                    break
+                yield chunk
+        finally:
+            try:
+                upstream.close()
+            except Exception:  # noqa: BLE001
+                pass
+
+    return StreamingResponse(_pump(), media_type=ctype, headers=headers,
+                             status_code=upstream.status)
 
 
 def _relay_fits(pick: dict, audio: Optional[dict], cap_mb: int = 150) -> bool:
@@ -1992,11 +2044,11 @@ async def download_video(
             pick = (_relay_pick(relayed, "audio") or chosen
                     or _relay_pick(relayed, "progressive"))
             if pick:
-                return _relay_redirect(pick, safe_title, "audio/mp4")
+                return await _relay_stream_response(pick, safe_title, request, "audio/mp4")
 
         # already has sound -> hand the browser straight to the Worker
         if chosen and chosen.get("has_audio") and chosen.get("height"):
-            return _relay_redirect(chosen, safe_title, "video/mp4")
+            return await _relay_stream_response(chosen, safe_title, request, "video/mp4")
 
         # video-only -> mux it with the best audio so it is never silent
         if chosen and chosen.get("height"):
@@ -2013,7 +2065,7 @@ async def download_video(
         fallback = (_relay_streamable(relayed, "progressive")
                     or _relay_streamable(relayed, "video"))
         if fallback:
-            return _relay_redirect(fallback, safe_title, "video/mp4")
+            return await _relay_stream_response(fallback, safe_title, request, "video/mp4")
 
         return JSONResponse(
             {"success": False, "error": "YouTube refused every stream for this video."},
