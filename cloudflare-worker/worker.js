@@ -56,7 +56,7 @@ const CLIENTS = [
   },
 ];
 
-const VERSION = "6";
+const VERSION = "7";
 
 const CORS = {
   "access-control-allow-origin": "*",
@@ -280,8 +280,8 @@ async function grab(request) {
       }
       const ps = data?.playabilityStatus || {};
       if (ps.status !== "OK") {
+        // One client saying "unavailable" says nothing about the others - keep going.
         attempts.push({ client: client.name, playability: ps.status, reason: ps.reason || "" });
-        if (["ERROR", "UNPLAYABLE"].includes(ps.status)) break;
         continue;
       }
       const sd = data.streamingData || {};
@@ -336,7 +336,6 @@ async function grab(request) {
       attempts.push({ client: client.name, itag: pick.itag, http: upstream.status });
       try { await upstream.body?.cancel(); } catch (_) { /* ignore */ }
     }
-    if (attempts.some((a) => a.playability === "ERROR" || a.playability === "UNPLAYABLE")) break;
   }
 
   return json({ ok: false, error: "no stream served", attempts }, 502);
