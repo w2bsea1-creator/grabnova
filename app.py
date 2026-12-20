@@ -1525,7 +1525,7 @@ def _relay_failure(exc: Exception) -> str:
 _RELAY_WINDOW = 1024 * 1024
 _RELAY_WINDOW_STEPS = (1024 * 1024, 512 * 1024, 256 * 1024,
                        64 * 1024, 16 * 1024)
-APP_REV = "pot-4"
+APP_REV = "pot-5"
 
 
 _grab_state: dict = {"checked": 0.0, "ready": False}
@@ -1549,30 +1549,53 @@ def _relay_grab_ready() -> bool:
 
 
 _yt_pot_cache: dict = {}
+_yt_vd_cache: dict = {"at": 0.0, "vd": ""}
 
 
-def _yt_pot(video_id: str) -> str:
-    """Mint a PO token for this video with the bundled provider (script mode).
+def _relay_visitor() -> str:
+    """The visitor id the Worker will use, so the token can be bound to it.
 
-    A PO token is what stops YouTube from answering "Sign in to confirm you're
-    not a bot" and from capping every stream URL at about 1 MB.
+    A GVS token is bound to a video id *and* a visitor/session identity; a token
+    minted for one visitor is refused when the player request carries another.
+    """
+    if _yt_vd_cache["vd"] and _yt_vd_cache["at"] > time.time() - 1800:
+        return _yt_vd_cache["vd"]
+    try:
+        with urllib.request.urlopen(f"{GN_RELAY}/vd", timeout=10) as resp:
+            blob = json.loads(resp.read(65536) or b"{}") or {}
+        vd = str(blob.get("visitor") or "")
+    except Exception:  # noqa: BLE001
+        vd = ""
+    if vd:
+        _yt_vd_cache.update({"at": time.time(), "vd": vd})
+    return vd or str(_yt_vd_cache.get("vd") or "")
+
+
+def _yt_pot(video_id: str) -> tuple:
+    """Mint a PO token for this video against the Worker's visitor id.
+
+    The token is what lifts the ~1 MB per-URL cap and the "sign in to confirm
+    you're not a bot" refusal. Returns (token, visitor_id).
     """
     if not video_id or _pot_mode() != "script" or not POT_SCRIPT_MAIN.exists():
-        return ""
+        return "", ""
     hit = _yt_pot_cache.get(video_id)
     if hit and hit[0] > time.time():
-        return hit[1]
+        return hit[1], hit[2]
     node = _js_runtime().get("path") or "node"
     env = dict(os.environ)
     env.setdefault("XDG_CACHE_HOME", "/tmp/gn_cache")
+    vd = _relay_visitor()
+    cmd = [node, "build/generate_once.js", "-c", video_id]
+    if vd:
+        cmd += ["-v", vd]
+    token = ""
     try:
-        proc = subprocess.run([node, "build/generate_once.js", "-c", video_id],
-                              cwd=str(POT_SCRIPT_HOME), capture_output=True,
+        proc = subprocess.run(cmd, cwd=str(POT_SCRIPT_HOME), capture_output=True,
                               text=True, timeout=90, env=env)
     except Exception as exc:  # noqa: BLE001
         _log(f"pot: generation failed: {type(exc).__name__}: {str(exc)[:120]}")
-        return ""
-    token = ""
+        return "", vd
     for line in (proc.stdout or "").splitlines():
         line = line.strip()
         if line.startswith("{"):
@@ -1587,11 +1610,11 @@ def _yt_pot(video_id: str) -> str:
     if token:
         if len(_yt_pot_cache) > 60:
             _yt_pot_cache.clear()
-        _yt_pot_cache[video_id] = (time.time() + 1800, token)
-        _log(f"pot: minted for {video_id}")
+        _yt_pot_cache[video_id] = (time.time() + 1800, token, vd)
+        _log(f"pot: minted for {video_id} (visitor {'yes' if vd else 'no'})")
     else:
         _log(f"pot: no token in output ({proc.returncode}): {(proc.stdout or '')[-120:]!r}")
-    return token
+    return token, vd
 
 
 def _relay_grab_url(video_url: str, media: str, client: Optional[str] = None,
@@ -1608,7 +1631,7 @@ def _relay_grab_url(video_url: str, media: str, client: Optional[str] = None,
     if not itag:
         return None
     url = f"{GN_RELAY}/grab?u={quote(vid, safe='')}&itag={quote(itag, safe='')}"
-    token = _yt_pot(vid)
+    token, visitor = _yt_pot(vid)
     # A token is only useful to the clients that accept one, so let the Worker
     # lead with those instead of pinning the client that minted this pick.
     if client and not token:
@@ -1619,6 +1642,8 @@ def _relay_grab_url(video_url: str, media: str, client: Optional[str] = None,
         url += f"&h={int(height)}"
     if token:
         url += f"&pot={quote(token, safe='')}"
+        if visitor:
+            url += f"&vd={quote(visitor, safe='')}"
     return url
 
 
@@ -3019,10 +3044,12 @@ async def yt_test(url: str = Query(""), pot: int = Query(0),
             cname = client or ""
             if not cname and option:
                 cname = _relay_client_of(option.get("format_id") or "") or ""
-            token = _yt_pot(vid) if pot else ""
+            token, visitor = _yt_pot(vid) if pot else ("", "")
             target = f"{GN_RELAY}/grab?u={quote(vid, safe='')}&itag={quote(itag, safe='')}"
             if token:
                 target += f"&pot={quote(token, safe='')}"
+                if visitor:
+                    target += f"&vd={quote(visitor, safe='')}"
             elif cname:
                 target += f"&c={quote(cname, safe='')}"
             probe_headers = {"User-Agent": _STREAM_UA}
