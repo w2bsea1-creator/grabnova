@@ -2598,10 +2598,14 @@ async def yt_test(url: str = Query(""), pot: int = Query(0),
         else:
             body = b""
             try:
-                async for chunk in resp.body_iterator:
-                    body += chunk if isinstance(chunk, bytes) else chunk.encode()
-                    if len(body) >= 1024:
-                        break
+                if hasattr(resp, "path"):
+                    with open(resp.path, "rb") as fh:
+                        body = fh.read(2048)
+                else:
+                    async for chunk in resp.body_iterator:
+                        body += chunk if isinstance(chunk, bytes) else chunk.encode()
+                        if len(body) >= 1024:
+                            break
             except Exception as exc:  # noqa: BLE001
                 payload["dl_error"] = f"{type(exc).__name__}: {exc}"
             headers = {k: v for k, v in dict(resp.headers).items()
