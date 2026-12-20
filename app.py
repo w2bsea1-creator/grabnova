@@ -1898,7 +1898,7 @@ async def download_video(
             if want_audio:
                 pick = _relay_pick(relayed, "audio") or _relay_pick(relayed, "progressive")
                 if pick:
-                    media = _relay_decode(pick["format_id"])
+                    media = _relay_decode(pick_opt["format_id"])
                     try:
                         upstream = await asyncio.get_event_loop().run_in_executor(
                             None, _relay_open, media)
@@ -2152,7 +2152,8 @@ async def pot_test(request: Request):
 @app.get("/api/yt-test")
 async def yt_test(url: str = Query(""), pot: int = Query(0),
                   verbose: int = Query(0), nocookies: int = Query(0),
-                  client: str = Query(""), warp: str = Query(""), src: str = Query("")):
+                  client: str = Query(""), warp: str = Query(""), src: str = Query(""),
+                  pick: int = Query(0)):
     """Public, read-only smoke test: does this deployment still hit the bot check?
 
     Example: /api/yt-test?url=https://www.youtube.com/shorts/UfmcxX3R9Q0
@@ -2231,18 +2232,29 @@ async def yt_test(url: str = Query(""), pot: int = Query(0),
         return payload
     if src == "relaystream":
         def _rs():
+            import traceback
             info = _relay_info(url)
             if not info:
                 return {"ok": False, "error": "relay info failed"}
-            media = _relay_decode(info["options"][0]["format_id"])
+            idx = max(0, min(int(pick or 0), len(info["options"]) - 1))
+            pick_opt = info["options"][idx]
+            media = _relay_decode(pick["format_id"])
             target = f"{GN_RELAY}/stream?u={quote(media, safe='')}"
             req = urllib.request.Request(target, headers={"Range": "bytes=0-2047",
                                                           "User-Agent": "GrabNova/test"})
-            with urllib.request.urlopen(req, timeout=60) as resp:
-                blob = resp.read(2048)
-                return {"ok": bool(blob), "status": resp.status, "bytes": len(blob),
-                        "ctype": resp.headers.get("Content-Type"),
-                        "range": resp.headers.get("Content-Range")}
+            try:
+                with urllib.request.urlopen(req, timeout=60) as resp:
+                    blob = resp.read(2048)
+                    return {"ok": bool(blob), "status": resp.status, "bytes": len(blob),
+                            "pick": pick_opt.get("quality"),
+                            "ctype": resp.headers.get("Content-Type"),
+                            "range": resp.headers.get("Content-Range")}
+            except Exception as exc:  # noqa: BLE001
+                return {"ok": False, "pick": pick_opt.get("quality"),
+                        "error": f"{type(exc).__name__}: {str(exc)[:200]}",
+                        "trace": traceback.format_exc()[-400:]}
+            finally:
+                pass
         payload["relaystream"] = await asyncio.get_event_loop().run_in_executor(None, _rs)
         payload["elapsed"] = round(time.time() - started, 2)
         return payload
