@@ -1465,6 +1465,74 @@ def _relay_info(url: str) -> Optional[dict]:
     }
 
 
+def _relay_stream_url(media: str) -> str:
+    return f"{GN_RELAY}/stream?u={quote(media, safe='')}"
+
+
+def _relay_open(media: str):
+    req = urllib.request.Request(_relay_stream_url(media), headers={
+        "User-Agent": "GrabNova/1.0",
+    })
+    return urllib.request.urlopen(req, timeout=120)
+
+
+def _relay_pick(info: dict, want: str) -> Optional[dict]:
+    """want: 'audio' -> best audio-only, 'video' -> tallest video-only,
+    'progressive' -> a stream that already has both."""
+    formats = info.get("formats") or []
+
+    def meta(f):
+        try:
+            return json.loads(f.get("meta") or "{}")
+        except Exception:  # noqa: BLE001
+            return {}
+
+    progressive = [f for f in formats if f.get("has_audio") and f.get("height")]
+    audio_only = [f for f in formats if f.get("has_audio") and not f.get("height")]
+    video_only = [f for f in formats if not f.get("has_audio") and f.get("height")]
+
+    if want == "progressive":
+        return (sorted(progressive, key=lambda f: -(f.get("height") or 0)) or [None])[0]
+    if want == "audio":
+        return (sorted(audio_only, key=lambda f: -(f.get("filesize") or 0)) or [None])[0]
+    return (sorted(video_only, key=lambda f: -(f.get("height") or 0)) or [None])[0]
+
+
+def _relay_muxed_file(info: dict, safe_title: str) -> Optional[Path]:
+    """Download best video + best audio through the relay and mux them to mp4."""
+    ffmpeg = get_ffmpeg_location()
+    video = _relay_pick(info, "video")
+    audio = _relay_pick(info, "audio")
+    if not video or not audio:
+        return None
+    if (video.get("filesize") or 0) + (audio.get("filesize") or 0) > 350 * 1024 * 1024:
+        _log("relay: too large to mux, will fall back")
+        return None
+    if not ffmpeg:
+        _log("relay: no ffmpeg, cannot mux")
+        return None
+
+    work = Path(tempfile.mkdtemp(prefix="gnmux-"))
+    vpath = work / "v.bin"
+    apath = work / "a.bin"
+    out = work / f"{safe_title}.mp4"
+    try:
+        for target, opt in ((vpath, video), (apath, audio)):
+            media = _relay_decode(opt["format_id"])
+            with _relay_open(media) as resp, open(target, "wb") as fh:
+                shutil.copyfileobj(resp, fh, 262144)
+        cmd = [ffmpeg, "-y", "-loglevel", "error", "-i", str(vpath), "-i", str(apath),
+               "-c", "copy", "-movflags", "+faststart", str(out)]
+        proc = subprocess.run(cmd, capture_output=True, timeout=240)
+        if proc.returncode != 0 or not out.exists():
+            _log(f"relay: mux failed: {proc.stderr[:200]!r}")
+            return None
+        return out
+    except Exception as exc:  # noqa: BLE001
+        _log(f"relay: mux error: {type(exc).__name__}: {str(exc)[:150]}")
+        return None
+
+
 def _extract_via_proxy(url: str, max_proxies: int = 3) -> Optional[dict]:
     """yt-dlp extraction through free proxies, since this IP is refused."""
     from yt_dlp import YoutubeDL
@@ -1689,6 +1757,18 @@ async def extract_api(request: Request, payload: ExtractReq):
         msg = msg.split("\n")[0][:400]
         low = msg.lower()
         bot = ("sign in to confirm" in low) or ("not a bot" in low) or ("use --cookies" in low)
+        if _relay_enabled() and _is_youtube_url(url):
+            # Relay first: the bot check is guaranteed for this IP, so don't pay
+            # for a doomed yt-dlp attempt.
+            try:
+                relayed = await asyncio.get_event_loop().run_in_executor(None, _relay_info, url)
+            except Exception:  # noqa: BLE001
+                relayed = None
+            if relayed:
+                resp = JSONResponse(relayed)
+                if tokens:
+                    _set_auth_cookies(resp, tokens)
+                return resp
         if bot and _relay_enabled():
             try:
                 relayed = await asyncio.get_event_loop().run_in_executor(None, _relay_info, url)
@@ -1807,6 +1887,78 @@ async def download_video(
                 headers[key] = value
         return StreamingResponse(_pump(), media_type=headers.pop("Content-Type", "application/octet-stream"),
                                  headers=headers, status_code=200)
+    if (_relay_enabled() and _is_youtube_url(url)
+            and str(format_id) in ("best", "bestaudio")):
+        # The UI's own "Best"/"Audio" buttons: YouTube refuses this IP, so build the
+        # file through the relay instead of yt-dlp. Video-only rungs are muxed with
+        # the best audio track so the result is never silently mute.
+        relayed = await asyncio.get_event_loop().run_in_executor(None, _relay_info, url)
+        if relayed:
+            want_audio = bool(is_audio) or str(format_id) == "bestaudio"
+            if want_audio:
+                pick = _relay_pick(relayed, "audio") or _relay_pick(relayed, "progressive")
+                if pick:
+                    media = _relay_decode(pick["format_id"])
+                    try:
+                        upstream = await asyncio.get_event_loop().run_in_executor(
+                            None, _relay_open, media)
+                    except Exception as exc:  # noqa: BLE001
+                        _log(f"relay: audio open failed: {exc}")
+                        upstream = None
+                    if upstream is not None:
+                        ext = "m4a" if pick.get("ext") in (None, "mp4") else pick.get("ext")
+                        headers = {"Content-Disposition":
+                                   f'attachment; filename="{safe_title}.{ext}"'}
+                        for key in ("Content-Type", "Content-Length"):
+                            value = upstream.headers.get(key)
+                            if value:
+                                headers[key] = value
+                        headers.setdefault("Content-Type", "audio/mp4")
+                        headers["Content-Type"] = "audio/mp4"
+
+                        def _pump_audio():
+                            while True:
+                                chunk = upstream.read(262144)
+                                if not chunk:
+                                    break
+                                yield chunk
+                            upstream.close()
+
+                        return StreamingResponse(_pump_audio(), headers=headers, media_type="audio/mp4")
+            else:
+                muxed = await asyncio.get_event_loop().run_in_executor(
+                    None, _relay_muxed_file, relayed, safe_title)
+                if muxed:
+                    return FileResponse(str(muxed), media_type="video/mp4",
+                                        filename=f"{safe_title}.mp4")
+                pick = _relay_pick(relayed, "progressive")
+                if pick:
+                    media = _relay_decode(pick["format_id"])
+                    try:
+                        upstream = await asyncio.get_event_loop().run_in_executor(
+                            None, _relay_open, media)
+                    except Exception as exc:  # noqa: BLE001
+                        _log(f"relay: progressive open failed: {exc}")
+                        upstream = None
+                    if upstream is not None:
+                        headers = {"Content-Disposition":
+                                   f'attachment; filename="{safe_title}.mp4"'}
+                        for key in ("Content-Type", "Content-Length"):
+                            value = upstream.headers.get(key)
+                            if value:
+                                headers[key] = value
+                        headers["Content-Type"] = "video/mp4"
+
+                        def _pump_video():
+                            while True:
+                                chunk = upstream.read(262144)
+                                if not chunk:
+                                    break
+                                yield chunk
+                            upstream.close()
+
+                        return StreamingResponse(_pump_video(), headers=headers, media_type="video/mp4")
+
     if format_id and str(format_id).startswith("http"):
         # mirror fallback handed us a ready stream URL - proxy it, no yt-dlp needed
         ext = "mp3" if is_audio else "mp4"
