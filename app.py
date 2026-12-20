@@ -1593,6 +1593,21 @@ def _relay_redirect(pick: dict, name: str, media_type: str = "") -> RedirectResp
     return RedirectResponse(target, status_code=302)
 
 
+def _relay_fits(pick: dict, audio: Optional[dict], cap_mb: int = 150) -> bool:
+    total = (pick.get("filesize") or 0) + ((audio or {}).get("filesize") or 0)
+    return 0 < total <= cap_mb * 1024 * 1024
+
+
+def _relay_fittable_video(info: dict, audio: Optional[dict], cap_mb: int = 150) -> Optional[dict]:
+    """Tallest video-only rung whose size plus the audio track still fits."""
+    formats = info.get("options") or info.get("formats") or []
+    pool = [f for f in formats if f.get("height") and not f.get("has_audio")]
+    for cand in sorted(pool, key=lambda f: -(f.get("height") or 0)):
+        if _relay_fits(cand, audio, cap_mb):
+            return cand
+    return None
+
+
 def _relay_muxed_file(info: dict, safe_title: str, video: Optional[dict] = None,
                       audio: Optional[dict] = None) -> Optional[Path]:
     """Download a video + audio pair through the relay and mux them to mp4."""
@@ -1986,11 +2001,13 @@ async def download_video(
         # video-only -> mux it with the best audio so it is never silent
         if chosen and chosen.get("height"):
             audio = _relay_pick(relayed, "audio")
-            muxed = await loop.run_in_executor(
-                None, _relay_muxed_file, relayed, safe_title, chosen, audio)
-            if muxed:
-                return FileResponse(str(muxed), media_type="video/mp4",
-                                    filename=_relay_ascii(safe_title, "mp4"))
+            muxable = chosen if _relay_fits(chosen, audio) else _relay_fittable_video(relayed, audio)
+            if muxable:
+                muxed = await loop.run_in_executor(
+                    None, _relay_muxed_file, relayed, safe_title, muxable, audio)
+                if muxed:
+                    return FileResponse(str(muxed), media_type="video/mp4",
+                                        filename=_relay_ascii(safe_title, "mp4"))
 
         # last resort: whatever plays
         fallback = (_relay_streamable(relayed, "progressive")
@@ -2309,7 +2326,13 @@ async def yt_test(url: str = Query(""), pot: int = Query(0),
             video = _relay_streamable(info, "video")
             audio = _relay_streamable(info, "audio")
             progressive = _relay_streamable(info, "progressive")
+            audio_pick = _relay_pick(info, "audio")
+            chosen = _relay_pick(info, "progressive") or _relay_pick(info, "video")
+            fits = bool(chosen and _relay_fits(chosen, audio_pick))
             return {"ok": bool(video or progressive), "client": info.get("_client"),
+                    "route": ("redirect" if (progressive or (chosen and chosen.get("has_audio")))
+                              else "mux" if fits else "fittable-mux"
+                              if _relay_fittable_video(info, audio_pick) else "video-only"),
                     "video": (video or {}).get("quality"),
                     "audio": (audio or {}).get("quality"),
                     "progressive": (progressive or {}).get("quality"),
