@@ -1522,7 +1522,7 @@ def _relay_failure(exc: Exception) -> str:
 _RELAY_WINDOW = 10 * 1024 * 1024
 _RELAY_WINDOW_STEPS = (10 * 1024 * 1024, 2 * 1024 * 1024, 512 * 1024,
                        128 * 1024, 32 * 1024)
-APP_REV = "grab-3"
+APP_REV = "grab-4"
 
 
 _grab_state: dict = {"checked": 0.0, "ready": False}
@@ -2945,6 +2945,7 @@ async def yt_test(url: str = Query(""), pot: int = Query(0),
         def _gr():
             began = time.time()
             itag = (rg or "").strip()
+            option = None
             if not itag:
                 got = _yt_info(url)
                 if not got:
@@ -2953,10 +2954,15 @@ async def yt_test(url: str = Query(""), pot: int = Query(0),
                 decoded = _relay_decode(option["format_id"]) or ""
                 itag = (urllib.parse.parse_qs(urllib.parse.urlsplit(decoded).query).get("itag") or [""])[0]
             vid = _youtube_id(url) or ""
+            cname = client or ""
+            if not cname and option:
+                cname = _relay_client_of(option.get("format_id") or "") or ""
             target = f"{GN_RELAY}/grab?u={quote(vid, safe='')}&itag={quote(itag, safe='')}"
+            if cname:
+                target += f"&c={quote(cname, safe='')}"
             req = urllib.request.Request(target, headers={"User-Agent": _STREAM_UA,
                                                           "Range": "bytes=0-1048575"})
-            out = {"itag": itag, "grab_ready": _relay_grab_ready()}
+            out = {"itag": itag, "client": cname, "grab_ready": _relay_grab_ready()}
             try:
                 with urllib.request.urlopen(req, timeout=60) as resp:
                     blob = resp.read(262144)
