@@ -1527,7 +1527,7 @@ def _relay_failure(exc: Exception, body_text: Optional[str] = None) -> str:
 _RELAY_WINDOW = 1024 * 1024
 _RELAY_WINDOW_STEPS = (1024 * 1024, 512 * 1024, 256 * 1024,
                        64 * 1024, 16 * 1024)
-APP_REV = "pot-6"
+APP_REV = "pot-7"
 
 
 _grab_state: dict = {"checked": 0.0, "ready": False}
@@ -1562,15 +1562,20 @@ def _relay_visitor() -> str:
     """
     if _yt_vd_cache["vd"] and _yt_vd_cache["at"] > time.time() - 1800:
         return _yt_vd_cache["vd"]
-    try:
-        with urllib.request.urlopen(f"{GN_RELAY}/vd", timeout=10) as resp:
-            blob = json.loads(resp.read(65536) or b"{}") or {}
-        vd = str(blob.get("visitor") or "")
-    except Exception:  # noqa: BLE001
-        vd = ""
-    if vd:
-        _yt_vd_cache.update({"at": time.time(), "vd": vd})
-    return vd or str(_yt_vd_cache.get("vd") or "")
+    for attempt in range(2):
+        try:
+            # the query string keeps a stale edge cache out of the way
+            with urllib.request.urlopen(
+                    f"{GN_RELAY}/vd?t={int(time.time())}{attempt}", timeout=12) as resp:
+                blob = json.loads(resp.read(65536) or b"{}") or {}
+            vd = str(blob.get("visitor") or "")
+        except Exception as exc:  # noqa: BLE001
+            _log(f"vd: {type(exc).__name__}: {str(exc)[:120]}")
+            vd = ""
+        if vd:
+            _yt_vd_cache.update({"at": time.time(), "vd": vd})
+            return vd
+    return str(_yt_vd_cache.get("vd") or "")
 
 
 def _yt_pot(video_id: str) -> tuple:
@@ -1581,13 +1586,16 @@ def _yt_pot(video_id: str) -> tuple:
     """
     if not video_id or _pot_mode() != "script" or not POT_SCRIPT_MAIN.exists():
         return "", ""
+    vd = _relay_visitor()
     hit = _yt_pot_cache.get(video_id)
-    if hit and hit[0] > time.time():
+    # A token minted before the visitor id was reachable is still usable, but a
+    # token bound to the Worker's own visitor is what actually clears the bot
+    # check, so re-mint once the id shows up.
+    if hit and hit[0] > time.time() and (hit[2] or not vd):
         return hit[1], hit[2]
     node = _js_runtime().get("path") or "node"
     env = dict(os.environ)
     env.setdefault("XDG_CACHE_HOME", "/tmp/gn_cache")
-    vd = _relay_visitor()
     cmd = [node, "build/generate_once.js", "-c", video_id]
     if vd:
         cmd += ["-v", vd]
