@@ -1519,7 +1519,7 @@ def _relay_failure(exc: Exception) -> str:
 # bytes=0- -> 403, bytes=0-10485759 -> 206, bytes=0-64641075 -> 403). So every
 # download is pulled as a chain of bounded windows.
 _RELAY_WINDOW = 10 * 1024 * 1024
-APP_REV = "win-3"
+APP_REV = "win-4"
 
 
 def _relay_open(media: str, client: Optional[str] = None,
@@ -2781,9 +2781,12 @@ async def yt_test(url: str = Query(""), pot: int = Query(0),
                             "ctype": resp.headers.get("Content-Type"),
                             "range": resp.headers.get("Content-Range")}
             except Exception as exc:  # noqa: BLE001
+                host = (re.sub(r"^https?://([^/]+).*", r"\1", target) or "")[:60]
                 return {"ok": False, "pick": pick_opt.get("quality"),
-                        "error": f"{type(exc).__name__}: {str(exc)[:200]}",
-                        "trace": traceback.format_exc()[-400:]}
+                        "error": _relay_failure(exc), "host": host,
+                        "range": req.get_header("Range"),
+                        "ext": pick_opt.get("ext"),
+                        "trace": traceback.format_exc()[-300:]}
             finally:
                 pass
         payload["relaystream"] = await asyncio.get_event_loop().run_in_executor(None, _rs)
