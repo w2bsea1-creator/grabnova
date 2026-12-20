@@ -1527,7 +1527,7 @@ def _relay_failure(exc: Exception, body_text: Optional[str] = None) -> str:
 _RELAY_WINDOW = 1024 * 1024
 _RELAY_WINDOW_STEPS = (1024 * 1024, 512 * 1024, 256 * 1024,
                        64 * 1024, 16 * 1024)
-APP_REV = "pot-7"
+APP_REV = "pot-8"
 
 
 _grab_state: dict = {"checked": 0.0, "ready": False}
@@ -3058,18 +3058,22 @@ async def yt_test(url: str = Query(""), pot: int = Query(0),
             if not cname and option:
                 cname = _relay_client_of(option.get("format_id") or "") or ""
             token, visitor = _yt_pot(vid) if pot else ("", "")
+            forced = (cf or "").upper()
             target = f"{GN_RELAY}/grab?u={quote(vid, safe='')}&itag={quote(itag, safe='')}"
             if token:
                 target += f"&pot={quote(token, safe='')}"
                 if visitor:
                     target += f"&vd={quote(visitor, safe='')}"
-            elif cname:
+            if forced:
+                target += f"&c={quote(forced, safe='')}"
+            elif cname and not token:
                 target += f"&c={quote(cname, safe='')}"
             probe_headers = {"User-Agent": _STREAM_UA}
             if not norange:
                 probe_headers["Range"] = rng or "bytes=0-1048575"
             req = urllib.request.Request(target, headers=probe_headers)
             out = {"itag": itag, "client": cname, "pot": "yes" if token else "no",
+                   "visitor": "yes" if visitor else "no",
                    "range_sent": probe_headers.get("Range"),
                    "grab_ready": _relay_grab_ready()}
             try:
