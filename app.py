@@ -1525,7 +1525,7 @@ def _relay_failure(exc: Exception) -> str:
 _RELAY_WINDOW = 1024 * 1024
 _RELAY_WINDOW_STEPS = (1024 * 1024, 512 * 1024, 256 * 1024,
                        64 * 1024, 16 * 1024)
-APP_REV = "pot-1"
+APP_REV = "pot-2"
 
 
 _grab_state: dict = {"checked": 0.0, "ready": False}
@@ -1608,13 +1608,15 @@ def _relay_grab_url(video_url: str, media: str, client: Optional[str] = None,
     if not itag:
         return None
     url = f"{GN_RELAY}/grab?u={quote(vid, safe='')}&itag={quote(itag, safe='')}"
-    if client:
+    token = _yt_pot(vid)
+    # A token is only useful to the clients that accept one, so let the Worker
+    # lead with those instead of pinning the client that minted this pick.
+    if client and not token:
         url += f"&c={quote(client, safe='')}"
     if kind:
         url += f"&kind={quote(kind, safe='')}"
     if height:
         url += f"&h={int(height)}"
-    token = _yt_pot(vid)
     if token:
         url += f"&pot={quote(token, safe='')}"
     return url
@@ -3017,14 +3019,18 @@ async def yt_test(url: str = Query(""), pot: int = Query(0),
             cname = client or ""
             if not cname and option:
                 cname = _relay_client_of(option.get("format_id") or "") or ""
+            token = _yt_pot(vid) if pot else ""
             target = f"{GN_RELAY}/grab?u={quote(vid, safe='')}&itag={quote(itag, safe='')}"
-            if cname:
+            if token:
+                target += f"&pot={quote(token, safe='')}"
+            elif cname:
                 target += f"&c={quote(cname, safe='')}"
             probe_headers = {"User-Agent": _STREAM_UA}
             if not norange:
                 probe_headers["Range"] = rng or "bytes=0-1048575"
             req = urllib.request.Request(target, headers=probe_headers)
-            out = {"itag": itag, "client": cname, "range_sent": probe_headers.get("Range"),
+            out = {"itag": itag, "client": cname, "pot": "yes" if token else "no",
+                   "range_sent": probe_headers.get("Range"),
                    "grab_ready": _relay_grab_ready()}
             try:
                 with urllib.request.urlopen(req, timeout=60) as resp:
@@ -3035,6 +3041,12 @@ async def yt_test(url: str = Query(""), pot: int = Query(0),
                                 "range": resp.headers.get("Content-Range")})
             except Exception as exc:  # noqa: BLE001
                 out.update({"ok": False, "error": _relay_failure(exc)})
+                body = getattr(exc, "read", None)
+                if body is not None:
+                    try:
+                        out["body"] = json.loads(exc.read().decode("utf-8", "replace"))
+                    except Exception:  # noqa: BLE001
+                        pass
             out["seconds"] = round(time.time() - began, 2)
             return out
         payload["grab"] = await asyncio.get_event_loop().run_in_executor(None, _gr)
