@@ -1527,7 +1527,7 @@ def _relay_failure(exc: Exception, body_text: Optional[str] = None) -> str:
 _RELAY_WINDOW = 1024 * 1024
 _RELAY_WINDOW_STEPS = (1024 * 1024, 512 * 1024, 256 * 1024,
                        64 * 1024, 16 * 1024)
-APP_REV = "pot-11"
+APP_REV = "pot-12"
 
 
 _grab_state: dict = {"checked": 0.0, "ready": False}
@@ -2119,13 +2119,33 @@ _yt_mux_error: str = ""
 
 def _yt_mux(info: dict, title: str, video: dict, audio: Optional[dict],
             refresh=None, video_url: str = "") -> Optional[Path]:
+    """Mux a video+audio pair, and never trust a cache entry that is too small.
+
+    A truncated download used to be muxed and cached, so every later attempt kept
+    serving the short file (a 23 MB pick that stayed 2.3 MB forever).
+    """
     key = f"{video.get('format_id')}|{(audio or {}).get('format_id')}"
+    expected = int(video.get("filesize") or 0) + int((audio or {}).get("filesize") or 0)
     cached = _YT_MUX_CACHE.get(key)
     if cached and Path(cached).exists():
-        return Path(cached)
+        size = Path(cached).stat().st_size
+        if not expected or size >= expected * 0.9:
+            return Path(cached)
+        _log(f"relay: cached mux is short ({size} of ~{expected}), dropping it")
+        _YT_MUX_CACHE.pop(key, None)
+        try:
+            Path(cached).unlink()
+        except OSError:
+            pass
     path = _relay_muxed_file(info, _relay_ascii(title, "mp4")[:-4], video, audio, refresh,
                              video_url)
     if path:
+        size = path.stat().st_size
+        if expected and size < expected * 0.9:
+            _log(f"relay: mux is short ({size} of ~{expected}), not serving it")
+            global _yt_mux_error
+            _yt_mux_error = f"short mux: {size} of ~{expected} bytes"
+            return None
         _YT_MUX_CACHE[key] = str(path)
     return path
 
