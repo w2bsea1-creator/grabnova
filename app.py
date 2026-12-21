@@ -1527,7 +1527,7 @@ def _relay_failure(exc: Exception, body_text: Optional[str] = None) -> str:
 _RELAY_WINDOW = 1024 * 1024
 _RELAY_WINDOW_STEPS = (1024 * 1024, 512 * 1024, 256 * 1024,
                        64 * 1024, 16 * 1024)
-APP_REV = "pot-10"
+APP_REV = "pot-11"
 
 
 _grab_state: dict = {"checked": 0.0, "ready": False}
@@ -2016,6 +2016,29 @@ def _yt_payload(url: str, info: dict) -> dict:
     }
 
 
+def _relay_fetch_temp(pick: dict, refresh=None, video_url: str = "",
+                      suffix: str = ".bin") -> tuple:
+    """Pull a whole stream into a temp file and check we really got all of it.
+
+    A refused window used to end the pipe mid-file, so the browser saved a
+    silently truncated video (23 MB advertised, 2.3 MB on disk). Downloading to
+    a file first lets the size be verified before anything is served.
+    """
+    work = Path(tempfile.mkdtemp(prefix="gnfile-"))
+    path = work / f"stream{suffix}"
+    got = 0
+    with open(path, "wb") as fh:
+        for chunk in _relay_stream_windows(pick, refresh=refresh, video_url=video_url):
+            fh.write(chunk)
+            got += len(chunk)
+    expected = int(pick.get("filesize") or 0)
+    if expected and got < expected * 0.97:
+        raise RuntimeError(f"short stream: {got} of {expected} bytes")
+    if not got:
+        raise RuntimeError("empty stream")
+    return path, got
+
+
 async def _relay_pipe(pick: dict, filename: str, request, media_type: str = "video/mp4",
                       primed: Optional[tuple] = None, refresh=None,
                       video_url: str = ""):
@@ -2029,6 +2052,31 @@ async def _relay_pipe(pick: dict, filename: str, request, media_type: str = "vid
     match = re.match(r"bytes=(\d+)-", request.headers.get("range") or "")
     if match:
         start = int(match.group(1))
+
+    ctype = "video/mp4" if media_type == "video/mp4" and (pick.get("ext") or "mp4") == "mp4" \
+        else ("video/webm" if (pick.get("ext") or "") == "webm" else media_type)
+    expected = int(pick.get("filesize") or 0)
+    if not start and expected and expected <= 400 * 1024 * 1024:
+        if primed:
+            try:
+                primed[1].close()
+            except Exception:  # noqa: BLE001
+                pass
+        loop = asyncio.get_event_loop()
+        try:
+            path, got = await loop.run_in_executor(
+                None, _relay_fetch_temp, pick, refresh, video_url,
+                "." + (pick.get("ext") or "mp4"))
+        except Exception as exc:  # noqa: BLE001
+            detail = _relay_failure(exc)
+            _log(f"yt: pipe download failed: {detail}")
+            return JSONResponse({"success": False,
+                                 "error": "YouTube cut this stream off - pick another quality.",
+                                 "detail": detail}, status_code=502)
+        _log(f"yt: served {got} bytes from a verified file")
+        return FileResponse(str(path), media_type=ctype, filename=filename,
+                            headers={"Content-Disposition": _disposition(filename),
+                                     "Cache-Control": "no-store"})
 
     if primed:
         first, windows = primed
@@ -2050,8 +2098,6 @@ async def _relay_pipe(pick: dict, filename: str, request, media_type: str = "vid
 
     headers = {"Content-Disposition": _disposition(filename), "Cache-Control": "no-store",
                "Accept-Ranges": "bytes"}
-    ctype = "video/mp4" if media_type == "video/mp4" and (pick.get("ext") or "mp4") == "mp4" \
-        else ("video/webm" if (pick.get("ext") or "") == "webm" else media_type)
 
     def _pump():
         try:
@@ -2168,6 +2214,8 @@ async def _yt_download(url: str, format_id: str, is_audio: bool, title: str, req
     """
     loop = asyncio.get_event_loop()
     want = str(format_id or "best")
+    # "best" may be bent to whatever works; a rung the user picked may not.
+    explicit = want not in ("", "best", "None")
     started = time.time()
     errors: list = []
     unavailable = False
@@ -2219,6 +2267,14 @@ async def _yt_download(url: str, format_id: str, is_audio: bool, title: str, req
         for kind, pick in _yt_candidates(info, chosen, audio):
             if time.time() - started > 250:
                 break
+            if explicit and pick.get("format_id") != chosen.get("format_id") and round_no < 2:
+                # Give the quality the user actually picked two full rounds
+                # before falling back to anything smaller.
+                continue
+            serve_title = title
+            if pick.get("format_id") != chosen.get("format_id"):
+                rung = pick.get("height") or 0
+                serve_title = f"{title} [{rung}p]" if rung else title
             if kind == "pipe":
                 first, gen = await _relay_prime(pick, _refresh, url)
                 if first is None:
@@ -2226,7 +2282,7 @@ async def _yt_download(url: str, format_id: str, is_audio: bool, title: str, req
                     continue
                 ext = pick.get("ext") or "mp4"
                 ctype = "video/webm" if ext == "webm" else "video/mp4"
-                return await _relay_pipe(pick, _relay_ascii(title, ext), request, ctype,
+                return await _relay_pipe(pick, _relay_ascii(serve_title, ext), request, ctype,
                                          primed=(first, gen), refresh=_refresh, video_url=url)
 
             # Video-only rung: make sure both halves really stream before paying
@@ -2245,10 +2301,10 @@ async def _yt_download(url: str, format_id: str, is_audio: bool, title: str, req
                     continue
                 _relay_drop(agen)
             mux_attempts += 1
-            muxed = await loop.run_in_executor(None, _yt_mux, info, title, pick, audio,
+            muxed = await loop.run_in_executor(None, _yt_mux, info, serve_title, pick, audio,
                                                _refresh, url)
             if muxed:
-                return _yt_serve_muxed(muxed, title)
+                return _yt_serve_muxed(muxed, serve_title)
             errors.append(_yt_mux_error or "mux failed")
 
         if errors and time.time() - started < 200:
@@ -2399,9 +2455,18 @@ def _relay_muxed_file(info: dict, safe_title: str, video: Optional[dict] = None,
     out = work / f"{safe_title}.{container}"
     try:
         for target, opt in ((vpath, video), (apath, audio)):
+            want_bytes = int(opt.get("filesize") or 0)
+            got = 0
             with open(target, "wb") as fh:
                 for chunk in _relay_stream_windows(opt, refresh=refresh, video_url=video_url):
                     fh.write(chunk)
+                    got += len(chunk)
+            # A short stream muxes into a short file without any error, which is
+            # how a 23 MB pick turned into a 2.3 MB download.
+            if not got or (want_bytes and got < want_bytes * 0.97):
+                _yt_mux_error = f"short stream: {got} of {want_bytes or '?'} bytes"
+                _log(f"relay: {_yt_mux_error}")
+                return None
         cmd = [ffmpeg, "-y", "-loglevel", "error", "-i", str(vpath), "-i", str(apath),
                "-c", "copy", "-map", "0:v:0", "-map", "1:a:0"]
         if container == "mp4":
