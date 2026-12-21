@@ -637,6 +637,46 @@ async def auth_providers(request: Request):
     }
 
 
+@app.get("/api/auth/supabase-probe")
+async def supabase_probe(provider: str = Query("google")):
+    """Does the Supabase project already host this provider's OAuth app?
+
+    Only the redirect target is reported (never a token or code), so this is safe
+    to expose and it answers one question: can Google be offered without the
+    owner creating new credentials?
+    """
+
+    class _NoRedirect(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, req, fp, code, msg, headers, newurl):  # noqa: D102
+            return None
+
+    target = (f"{SUPABASE_URL}/auth/v1/authorize?"
+              + urllib.parse.urlencode({"provider": provider,
+                                        "redirect_to": "https://grabnova.vercel.app/login"}))
+    out = {"ok": False, "provider": provider, "target": None, "hosted": False}
+    opener = urllib.request.build_opener(_NoRedirect)
+    try:
+        with opener.open(urllib.request.Request(target, headers={"User-Agent": OAUTH_UA}),
+                         timeout=20) as resp:
+            out.update({"ok": True, "status": resp.status,
+                        "target": (resp.headers.get("Location") or "")[:200]})
+    except urllib.error.HTTPError as exc:
+        loc = exc.headers.get("Location") if exc.headers else None
+        if loc:
+            out.update({"ok": True, "status": exc.code, "target": loc[:200]})
+        else:
+            body = exc.read().decode("utf-8", "replace")[:200]
+            out.update({"ok": False, "status": exc.code, "error": body})
+    except Exception as exc:  # noqa: BLE001
+        out.update({"ok": False, "error": f"{type(exc).__name__}: {str(exc)[:160]}"})
+    host = urllib.parse.urlsplit(out.get("target") or "").netloc.lower()
+    out["host"] = host
+    out["hosted"] = any(k in host for k in
+                        ("accounts.google.com", "facebook.com", "twitter.com", "x.com",
+                         "reddit.com", "instagram.com", "tiktok.com"))
+    return out
+
+
 @app.post("/api/auth/logout")
 async def auth_logout():
     return _drop_session(JSONResponse({"ok": True}))
