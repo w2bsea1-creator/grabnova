@@ -1527,7 +1527,7 @@ def _relay_failure(exc: Exception, body_text: Optional[str] = None) -> str:
 _RELAY_WINDOW = 1024 * 1024
 _RELAY_WINDOW_STEPS = (1024 * 1024, 512 * 1024, 256 * 1024,
                        64 * 1024, 16 * 1024)
-APP_REV = "pot-9"
+APP_REV = "pot-10"
 
 
 _grab_state: dict = {"checked": 0.0, "ready": False}
@@ -3114,6 +3114,7 @@ async def yt_test(url: str = Query(""), pot: int = Query(0),
                                 "served_itag": resp.headers.get("x-grabnova-itag"),
                                 "served_height": resp.headers.get("x-grabnova-height"),
                                 "pot_url": resp.headers.get("x-grabnova-pot-url"),
+                                "served_audio": resp.headers.get("x-grabnova-audio"),
                                 "range": resp.headers.get("Content-Range")})
             except Exception as exc:  # noqa: BLE001
                 raw = b""
