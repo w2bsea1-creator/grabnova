@@ -1529,7 +1529,7 @@ def _relay_failure(exc: Exception, body_text: Optional[str] = None) -> str:
 _RELAY_WINDOW = 1024 * 1024
 _RELAY_WINDOW_STEPS = (1024 * 1024, 512 * 1024, 256 * 1024,
                        64 * 1024, 16 * 1024)
-APP_REV = "pot-21"
+APP_REV = "pot-22"
 
 
 _grab_state: dict = {"checked": 0.0, "ready": False}
@@ -3221,9 +3221,19 @@ async def yt_test(url: str = Query(""), pot: int = Query(0),
         # A whole 24 MB mux takes longer than a smoke-test URL may stay open, so
         # the download runs in the background and the next poll reports its size.
         # That is the only way to prove "advertised 23.8 MB" really arrives.
-        if src == "muxpoll" or _YT_JOB.get("state") == "running":
+        if src == "muxpoll":
+            # Vercel freezes the container between requests, so the worker thread
+            # only advances while a request is open: hold this one for a moment.
+            deadline = time.time() + 9
+            while _YT_JOB.get("state") == "running" and time.time() < deadline:
+                await asyncio.sleep(0.3)
             payload["job"] = dict(_YT_JOB)
             payload["ok"] = _YT_JOB.get("state") == "done"
+            payload["elapsed"] = round(time.time() - started, 2)
+            return payload
+        if _YT_JOB.get("state") == "running":
+            payload["job"] = dict(_YT_JOB)
+            payload["ok"] = True
             payload["elapsed"] = round(time.time() - started, 2)
             return payload
         _YT_JOB.clear()
