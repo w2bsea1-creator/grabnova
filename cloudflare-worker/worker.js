@@ -57,7 +57,7 @@ const CLIENTS = [
   },
 ];
 
-const VERSION = "12";
+const VERSION = "13";
 
 const CORS = {
   "access-control-allow-origin": "*",
@@ -185,18 +185,37 @@ function withPot(url, pot) {
 /**
  * Which audio track is the original one?
  *
- * YouTube marks the track that matches the requester's language as
- * `audioIsDefault`, so on a Hindi video an English dub looks like the default
- * just because we send hl=en. The original track is the one whose displayName
- * says so ("Hindi original") - the same signal yt-dlp uses. Audio-description
- * tracks ("English descriptive") are the worst choice of all.
+ * Two markers exist and clients pick either one:
+ *   - audioTrack.displayName says "Hindi original" (what yt-dlp reads)
+ *   - the stream URL carries xtags=acont=original:lang=hi-IN (what the IOS
+ *     client sends - it omits audioTrack entirely)
+ *
+ * YouTube marks the track matching the requester's language as the default, so
+ * with hl=en an English dub "wins" unless the original marker is honoured.
+ * Audio-description tracks are the worst option of all.
  */
-function audioScore(f) {
+function audioTrack(f) {
   const track = f.audioTrack || {};
-  const name = (track.displayName || "").toLowerCase();
-  if (name.includes("descriptive")) return -2;
-  if (name.includes("original")) return 3;
-  if (track.audioIsDefault) return 1;
+  let name = (track.displayName || "").toLowerCase();
+  let lang = (track.id || "").split(".")[0] || "";
+  let tag = "";
+  try {
+    const xt = (new URL(f.url || "").searchParams.get("xtags") || "").toLowerCase();
+    tag = xt;
+    if (xt.includes("acont=original")) name = name || "original";
+    if (xt.includes("acont=dubbed")) name = name || "dubbed";
+    if (xt.includes("acont=descriptive")) name = name || "descriptive";
+    const m = xt.match(/lang=([a-z]{2,3}(?:-[a-z0-9]+)?)/);
+    if (!lang && m) lang = m[1];
+  } catch (_) { /* not a url, keep what we have */ }
+  return { name, lang, tag, isDefault: !!track.audioIsDefault };
+}
+
+function audioScore(f) {
+  const t = audioTrack(f);
+  if (t.name.includes("descriptive") || t.tag.includes("acont=descriptive")) return -2;
+  if (t.name.includes("original") || t.tag.includes("acont=original")) return 3;
+  if (t.isDefault) return 1;
   return 0;
 }
 
@@ -208,10 +227,14 @@ function pickAudio(rungs) {
 
 function label(f) {
   const size = f.contentLength ? `${(Number(f.contentLength) / 1048576).toFixed(1)} MB` : "";
-  const track = f.audioTrack || {};
-  const lang = track.displayName || "";
+  let track = "";
+  if ((f.mimeType || "").startsWith("audio/")) {
+    const t = audioTrack(f);
+    const original = t.name.includes("original") || t.tag.includes("acont=original");
+    track = [original ? "original" : (t.name || ""), t.lang].filter(Boolean).join(" · ");
+  }
   return [f.qualityLabel || (f.audioQuality ? "audio" : f.quality || ""),
-    f.mimeType?.split(";")[0]?.split("/")[1], lang, size].filter(Boolean).join(" · ");
+    f.mimeType?.split(";")[0]?.split("/")[1], track, size].filter(Boolean).join(" · ");
 }
 
 function encodeId(clientName, url) {
@@ -396,7 +419,14 @@ async function grab(request) {
       const raw = [...(sd.formats || []), ...(sd.adaptiveFormats || [])].filter((f) => f.url);
       let pick = null;
       if (wantItag) {
-        pick = raw.find((f) => Number(f.itag) === wantItag) || null;
+        const sameItag = raw.filter((f) => Number(f.itag) === wantItag);
+        // One itag can carry several language variants (140 is both the original
+        // and every dub), so the first match is not necessarily the right one.
+        pick = sameItag.length
+          ? (sameItag.every((f) => (f.mimeType || "").startsWith("audio/"))
+              ? pickAudio(sameItag)
+              : sameItag[0])
+          : null;
         if (!pick) {
           // A different client may not carry that itag at all: take the closest
           // equivalent (same kind, nearest height) instead of giving up.
@@ -467,6 +497,11 @@ async function grab(request) {
         out.set("x-grabnova-itag", String(pick.itag || ""));
         if (pick.height) out.set("x-grabnova-height", String(pick.height));
         if (wantItag && Number(pick.itag) !== wantItag) out.set("x-grabnova-substitute", String(wantItag));
+        if ((pick.mimeType || "").startsWith("audio/")) {
+          const t = audioTrack(pick);
+          out.set("x-grabnova-audio",
+            [t.name || "plain", t.lang].filter(Boolean).join(":"));
+        }
         out.set("x-grabnova-pot-url",
           /[?&]pot=/.test(media) ? (pot ? "token" : "upstream") : "none");
         for (const k of ["content-length", "content-range", "accept-ranges"]) {
