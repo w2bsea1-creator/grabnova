@@ -1527,7 +1527,7 @@ def _relay_failure(exc: Exception, body_text: Optional[str] = None) -> str:
 _RELAY_WINDOW = 1024 * 1024
 _RELAY_WINDOW_STEPS = (1024 * 1024, 512 * 1024, 256 * 1024,
                        64 * 1024, 16 * 1024)
-APP_REV = "pot-15"
+APP_REV = "pot-16"
 
 
 _grab_state: dict = {"checked": 0.0, "ready": False}
@@ -3452,6 +3452,25 @@ async def yt_test(url: str = Query(""), pot: int = Query(0),
                               "title": (mirrored or {}).get("title"),
                               "options": [o["quality"] for o in (mirrored or {}).get("options", [])][:6]}
                              if mirrored else "all instances failed")
+        payload["elapsed"] = round(time.time() - started, 2)
+        return payload
+    if pot and src == "potlive":
+        # The whole point of this probe: does the app's own token path work in
+        # production? It is the one call /grab needs, nothing else.
+        try:
+            token, visitor = await asyncio.get_event_loop().run_in_executor(
+                None, lambda: _yt_pot(_youtube_id(url) or ""))
+        except Exception as exc:  # noqa: BLE001
+            token, visitor = "", ""
+            payload["pot_error"] = f"{type(exc).__name__}: {str(exc)[:200]}"
+        payload["pot"] = {
+            "mode": _pot_mode() or None,
+            "token_len": len(token or ""),
+            "token_head": (token or "")[:24],
+            "visitor": (visitor or "")[:40],
+            "note": _yt_pot_note,
+        }
+        payload["ok"] = bool(token)
         payload["elapsed"] = round(time.time() - started, 2)
         return payload
     if pot:
