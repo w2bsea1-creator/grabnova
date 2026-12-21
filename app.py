@@ -1528,7 +1528,7 @@ def _relay_failure(exc: Exception, body_text: Optional[str] = None) -> str:
 _RELAY_WINDOW = 1024 * 1024
 _RELAY_WINDOW_STEPS = (1024 * 1024, 512 * 1024, 256 * 1024,
                        64 * 1024, 16 * 1024)
-APP_REV = "pot-18"
+APP_REV = "pot-19"
 
 
 _grab_state: dict = {"checked": 0.0, "ready": False}
@@ -1639,6 +1639,7 @@ def _yt_pot(video_id: str) -> tuple:
     return "", _relay_visitor()
 
 
+_relay_served: dict = {}
 _RELAY_LOOSE = False
 
 
@@ -1757,6 +1758,13 @@ def _relay_stream_windows(pick: dict, start: int = 0, total: Optional[int] = Non
             raise
         got = 0
         try:
+            # What the Worker actually served, so the bitrate/height/audio the
+            # user was promised can be checked against the pick that was asked.
+            global _relay_served
+            _relay_served = {k: resp.headers.get(k) for k in
+                             ("x-grabnova-itag", "x-grabnova-height",
+                              "x-grabnova-audio", "x-grabnova-substitute", "x-grabnova-client")
+                             if resp.headers.get(k)}
             match = re.match(r"bytes (\d+)-(\d+)/(\d+|\*)",
                              resp.headers.get("Content-Range") or "")
             if match and match.group(3).isdigit():
@@ -3394,6 +3402,8 @@ async def yt_test(url: str = Query(""), pot: int = Query(0),
                 except Exception:  # noqa: BLE001
                     pass
         payload["ok"] = bool((payload.get("dl") or {}).get("ok"))
+        if _relay_served:
+            payload["dl"]["served"] = dict(_relay_served)
         if _yt_mux_error:
             payload["mux_error"] = _yt_mux_error
         payload["elapsed"] = round(time.time() - started, 2)
