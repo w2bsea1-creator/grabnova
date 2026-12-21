@@ -1,8 +1,8 @@
 #!/bin/sh
 # Vercel build helper: install Python deps, prune bloat, fetch aria2c binary.
 set -e
-# Apply GrabNova source fixes (idempotent; exits 1 loudly if anchors are missing).
-python3 patch_fix.py
+# Source fixes are committed directly now: no build-time patching. (The old
+# patch step also rewrote the email/password login, which no longer exists.)
 pip install -r requirements.txt
 python3 - <<'PY' || true
 import os, glob, shutil, site
