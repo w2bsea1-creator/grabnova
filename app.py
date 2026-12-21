@@ -4,6 +4,7 @@ import re
 import json
 import shutil
 import tempfile
+import traceback
 import asyncio
 import socket
 import subprocess
@@ -1527,7 +1528,7 @@ def _relay_failure(exc: Exception, body_text: Optional[str] = None) -> str:
 _RELAY_WINDOW = 1024 * 1024
 _RELAY_WINDOW_STEPS = (1024 * 1024, 512 * 1024, 256 * 1024,
                        64 * 1024, 16 * 1024)
-APP_REV = "pot-17"
+APP_REV = "pot-18"
 
 
 _grab_state: dict = {"checked": 0.0, "ready": False}
@@ -2704,7 +2705,17 @@ def _info_to_payload(info: dict, url: str) -> dict:
 
 @app.middleware("http")
 async def no_stale_cache(request, call_response):
-    response = await call_response(request)
+    if request.url.path == "/api/yt-test":
+        # A bare 500 tells us nothing when the only way to reach this deployment
+        # is a smoke-test URL, so hand the crash back as JSON.
+        try:
+            response = await call_response(request)
+        except Exception as exc:  # noqa: BLE001
+            return JSONResponse({"ok": False, "rev": APP_REV,
+                                 "crash": f"{type(exc).__name__}: {str(exc)[:300]}",
+                                 "trace": "".join(traceback.format_exception(exc))[-1500:]})
+    else:
+        response = await call_response(request)
     response.headers["Cache-Control"] = "no-store, must-revalidate"
     response.headers["Pragma"] = "no-cache"
     return response
