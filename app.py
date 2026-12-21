@@ -2,6 +2,11 @@ import os
 import time
 import re
 import json
+import hmac
+import base64
+import hashlib
+import secrets
+import uuid
 import shutil
 import tempfile
 import threading
@@ -99,68 +104,136 @@ def sb_request(method: str, path: str, payload=None, token: Optional[str] = None
         return 502, {"message": str(e)[:300]}
 
 
-def _set_auth_cookies(response, session: dict):
-    at = session.get("access_token")
-    rt = session.get("refresh_token")
-    if at:
-        response.set_cookie(GN_AT, at, max_age=7 * 24 * 3600, httponly=True, samesite="lax", secure=True, path="/")
-    if rt:
-        response.set_cookie(GN_RT, rt, max_age=30 * 24 * 3600, httponly=True, samesite="lax", secure=True, path="/")
+# ============================================================
+#  ACCOUNTS & SIGN-IN  (OAuth only - no email/password, no OTP)
+#
+#  The page never creates a "new account": whoever signs in with the Google,
+#  Instagram, TikTok, X, Facebook or Reddit account they already have simply
+#  arrives as themselves. The first sign-in quietly creates the local profile
+#  row keyed by a stable id derived from (provider, provider user id), so the
+#  same social account always lands on the same profile.
+# ============================================================
+GN_SESSION = "gn_sess"          # signed identity cookie
+GN_OAUTH = "gn_oauth"           # short-lived state/verifier cookie
+SESSION_TTL = 30 * 24 * 3600
+OAUTH_TTL = 600
+
+# Handles: lowercase letters, digits, dot and underscore - the shape the profile
+# table has always used.
+USERNAME_RE = re.compile(r"^[a-z0-9._]{3,24}$")
+
+
+def _is_https(request: Request) -> bool:
+    proto = (request.headers.get("x-forwarded-proto") or request.url.scheme or "").lower()
+    return proto.startswith("https")
+
+
+def _cookie_secure(request: Request) -> bool:
+    # Secure cookies are refused over plain http, so only set the flag when the
+    # request really arrived over TLS.
+    return _is_https(request)
+
+
+# ---------------- signed session cookie ----------------
+_SECRET = os.environ.get("GN_SESSION_SECRET") or hashlib.sha256(
+    ("grabnova-session|" + (SUPABASE_SERVICE_KEY or SUPABASE_ANON_KEY)).encode("utf-8")
+).digest()
+
+
+def _b64e(raw: bytes) -> str:
+    return base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
+
+
+def _b64d(txt: str) -> bytes:
+    return base64.urlsafe_b64decode(txt + "=" * (-len(txt) % 4))
+
+
+def _sign(blob: dict) -> str:
+    body = _b64e(json.dumps(blob, separators=(",", ":"), ensure_ascii=False).encode("utf-8"))
+    mac = hmac.new(_SECRET, body.encode("ascii"), hashlib.sha256).hexdigest()
+    return f"{body}.{mac}"
+
+
+def _unsign(token: str) -> Optional[dict]:
+    if not token or token.count(".") != 1:
+        return None
+    body, _, mac = token.partition(".")
+    want = hmac.new(_SECRET, body.encode("ascii", "ignore"), hashlib.sha256).hexdigest()
+    if not hmac.compare_digest(mac, want):
+        return None
+    try:
+        blob = json.loads(_b64d(body))
+    except Exception:  # noqa: BLE001
+        return None
+    if not isinstance(blob, dict) or int(blob.get("exp") or 0) < time.time():
+        return None
+    return blob
+
+
+def _set_session(response, ident: dict, request: Optional[Request] = None):
+    secure = _cookie_secure(request) if request is not None else _cookie_secure_flag
+    response.set_cookie(
+        GN_SESSION, _sign(ident), max_age=SESSION_TTL, httponly=True,
+        samesite="lax", secure=secure, path="/",
+    )
     return response
 
 
-def _clear_auth_cookies(response):
-    response.delete_cookie(GN_AT, path="/")
-    response.delete_cookie(GN_RT, path="/")
+def _drop_session(response):
+    response.delete_cookie(GN_SESSION, path="/")
+    response.delete_cookie(GN_OAUTH, path="/")
     return response
 
 
-def _validate_session(at: Optional[str], rt: Optional[str]):
-    """Validate access token; auto-refresh with the refresh token if needed.
-    Returns (user_dict_or_None, new_access_token_or_None, new_refresh_token_or_None)."""
-    if at:
-        status, data = sb_request("GET", "/auth/v1/user", token=at)
-        if status == 200 and data.get("id"):
-            return data, None, None
-    if rt:
-        status, data = sb_request("POST", "/auth/v1/token?grant_type=refresh_token", {"refresh_token": rt})
-        if status == 200 and data.get("access_token"):
-            user = data.get("user") or {}
-            if not user.get("id"):
-                st2, user = sb_request("GET", "/auth/v1/user", token=data["access_token"])
-                if st2 != 200:
-                    return None, None, None
-            return user, data.get("access_token"), data.get("refresh_token")
-    return None, None, None
+_cookie_secure_flag = True  # updated per request by the auth routes
+
+
+def _session_user(ident: dict) -> dict:
+    """Shape the stored identity like the old Supabase user object."""
+    return {
+        "id": ident.get("uid"),
+        "email": ident.get("email"),
+        "user_metadata": {
+            "username": ident.get("username"),
+            "nickname": ident.get("name"),
+            "avatar_url": ident.get("avatar"),
+            "provider": ident.get("provider"),
+            "provider_handle": ident.get("handle"),
+            "bio": ident.get("bio") or "",
+            "avatar_color": ident.get("color") or "",
+        },
+    }
 
 
 async def _get_session_user(request: Request):
-    """Return (user, new_tokens) where new_tokens is a dict when tokens were refreshed."""
-    at = request.cookies.get(GN_AT)
-    rt = request.cookies.get(GN_RT)
-    if not at and not rt:
+    """Return (user, None): identity lives in our own signed cookie now."""
+    ident = _unsign(request.cookies.get(GN_SESSION) or "")
+    if not ident:
         return None, None
-    loop = asyncio.get_event_loop()
-    user, new_at, new_rt = await loop.run_in_executor(None, _validate_session, at, rt)
-    tokens = None
-    if new_at:
-        tokens = {"access_token": new_at, "refresh_token": new_rt}
-    return user, tokens
+    return _session_user(ident), None
 
 
 def _auth_json_error():
-    return JSONResponse({"error": "auth_required", "message": "Please log in to continue."}, status_code=401)
+    return JSONResponse({"error": "auth_required", "message": "Please log in to continue."},
+                        status_code=401)
 
 
 async def _require_user(request: Request):
-    user, tokens = await _get_session_user(request)
-    return user, tokens
+    return await _get_session_user(request)
+
+
+# ---------------- local profiles (Supabase REST, optional) ----------------
+def _profiles_ready() -> bool:
+    """Profiles are only writable with the service key; otherwise stay in-cookie."""
+    return bool(SUPABASE_SERVICE_KEY)
 
 
 def _profile_get(uid: str):
+    if not uid or not _profiles_ready():
+        return None
     status, data = sb_request(
         "GET",
-        f"/rest/v1/profiles?id=eq.{quote(uid)}&select=username,bio,avatar_color,password_set,created_at",
+        f"/rest/v1/profiles?id=eq.{quote(str(uid))}&select=username,bio,avatar_color,created_at",
         service=True,
     )
     if status == 200 and isinstance(data, list) and data:
@@ -169,6 +242,8 @@ def _profile_get(uid: str):
 
 
 def _username_available(username: str) -> bool:
+    if not _profiles_ready():
+        return True
     status, data = sb_request(
         "GET", f"/rest/v1/profiles?username=eq.{quote(username)}&select=id", service=True
     )
@@ -177,65 +252,258 @@ def _username_available(username: str) -> bool:
     return True
 
 
-def _find_email_by_username(username: str) -> Optional[str]:
-    status, data = sb_request(
-        "GET", f"/rest/v1/profiles?username=ilike.{quote(username)}&select=id", service=True
-    )
-    if status != 200 or not isinstance(data, list) or not data:
+def _clean_handle(raw: str) -> str:
+    handle = re.sub(r"[^a-z0-9._]", "", (raw or "").strip().lower())
+    handle = re.sub(r"^[._]+|[._]+$", "", handle)[:24]
+    return handle if USERNAME_RE.match(handle) else ""
+
+
+def _apply_username(uid: str, username: Optional[str], current: Optional[str]) -> Optional[str]:
+    """Let a user claim a handle, but never steal somebody else's."""
+    new = _clean_handle(username or "")
+    if not new or not uid or not _profiles_ready():
+        return current
+    if new == (current or "").strip().lower():
+        return new
+    if not _username_available(new):
+        return current
+    sb_request("PATCH", f"/rest/v1/profiles?id=eq.{quote(str(uid))}",
+               {"username": new}, service=True)
+    return new
+
+
+def _ensure_profile(uid: str, handle: str, display: str) -> Optional[dict]:
+    """Create the profile row on first sign-in; return it when it exists."""
+    if not _profiles_ready():
         return None
-    uid = data[0]["id"]
-    st2, usr = sb_request("GET", f"/auth/v1/admin/users/{uid}", service=True)
-    if st2 == 200:
-        return usr.get("email")
-    return None
-
-
-def _apply_username(uid: str, username: Optional[str], current_username: Optional[str]) -> Optional[str]:
-    """Set the profile username after verification. Only replaces auto-generated fallback names."""
-    if not username:
-        return current_username
-    username = username.strip().lower()
-    if not USERNAME_RE.match(username):
-        return current_username
-    cur = (current_username or "").strip().lower()
-    if cur == username:
-        return current_username
-    # Only overwrite auto-generated names (user_xxxxxxxxxx) to avoid stealing a chosen name.
-    if cur and not re.match(r"^user_[a-z0-9]{6,14}$", cur):
-        return current_username
-    if not _username_available(username):
-        return current_username
-    sb_request("PATCH", f"/rest/v1/profiles?id=eq.{quote(str(uid))}", {"username": username}, service=True)
-    sb_request("PUT", f"/auth/v1/admin/users/{uid}", {"user_metadata": {"username": username}}, service=True)
-    return username
+    prof = _profile_get(uid)
+    if prof is not None:
+        return prof
+    name = _clean_handle(handle) or _clean_handle(display) or ""
+    if not name or not _username_available(name):
+        name = "user_" + re.sub(r"[^a-z0-9]", "", str(uid))[:10]
+    sb_request("POST", "/rest/v1/profiles", {"id": uid, "username": name}, service=True)
+    return _profile_get(uid)
 
 
 # ============================================================
-#  PYDANTIC MODELS
+#  OAUTH PROVIDERS
+# ============================================================
+OAUTH_UA = "GrabNova/1.0 (+https://grabnova.vercel.app)"
+
+OAUTH_PROVIDERS: dict = {
+    "google": {
+        "label": "Google", "hint": "Gmail / Google account",
+        "client": "GOOGLE_CLIENT_ID", "secret": "GOOGLE_CLIENT_SECRET",
+        "scope": "openid email profile", "pkce": False,
+    },
+    "instagram": {
+        "label": "Instagram", "hint": "Instagram login",
+        "client": "INSTAGRAM_CLIENT_ID", "secret": "INSTAGRAM_CLIENT_SECRET",
+        "scope": os.environ.get("INSTAGRAM_SCOPE", "instagram_business_basic"), "pkce": False,
+    },
+    "tiktok": {
+        "label": "TikTok", "hint": "TikTok login",
+        "client": "TIKTOK_CLIENT_KEY", "secret": "TIKTOK_CLIENT_SECRET",
+        "scope": "user.info.basic", "pkce": False,
+    },
+    "x": {
+        "label": "X", "hint": "formerly Twitter",
+        "client": "TWITTER_CLIENT_ID", "secret": "TWITTER_CLIENT_SECRET",
+        "scope": "users.read tweet.read", "pkce": True,
+    },
+    "facebook": {
+        "label": "Facebook", "hint": "Facebook login",
+        "client": "FACEBOOK_CLIENT_ID", "secret": "FACEBOOK_CLIENT_SECRET",
+        "scope": "email public_profile", "pkce": False,
+    },
+    "reddit": {
+        "label": "Reddit", "hint": "Reddit login",
+        "client": "REDDIT_CLIENT_ID", "secret": "REDDIT_CLIENT_SECRET",
+        "scope": "identity", "pkce": False,
+    },
+}
+PROVIDER_ORDER = ["google", "instagram", "tiktok", "x", "facebook", "reddit"]
+
+
+def _provider_creds(pid: str) -> tuple:
+    spec = OAUTH_PROVIDERS.get(pid) or {}
+    if not spec:
+        return "", ""
+    return (os.environ.get(spec["client"], "") or "",
+            os.environ.get(spec["secret"], "") or "")
+
+
+def _provider_ready(pid: str) -> bool:
+    cid, sec = _provider_creds(pid)
+    return bool(cid and sec)
+
+
+def _public_base(request: Request) -> str:
+    base = (os.environ.get("GN_PUBLIC_BASE_URL") or "").strip().rstrip("/")
+    if base:
+        return base
+    return str(request.base_url).rstrip("/")
+
+
+def _redirect_uri(request: Request, pid: str) -> str:
+    return f"{_public_base(request)}/auth/{pid}/callback"
+
+
+def _authorize_url(pid: str, request: Request, state: str, verifier: str) -> str:
+    cid, _ = _provider_creds(pid)
+    ruri = _redirect_uri(request, pid)
+    spec = OAUTH_PROVIDERS[pid]
+    q = urllib.parse.urlencode
+    if pid == "google":
+        return "https://accounts.google.com/o/oauth2/v2/auth?" + q({
+            "client_id": cid, "redirect_uri": ruri, "response_type": "code",
+            "scope": spec["scope"], "state": state, "prompt": "select_account",
+            "access_type": "online", "include_granted_scopes": "true",
+        })
+    if pid == "facebook":
+        return "https://www.facebook.com/v19.0/dialog/oauth?" + q({
+            "client_id": cid, "redirect_uri": ruri, "response_type": "code",
+            "scope": spec["scope"], "state": state,
+        })
+    if pid == "instagram":
+        return "https://www.instagram.com/oauth/authorize?" + q({
+            "client_id": cid, "redirect_uri": ruri, "response_type": "code",
+            "scope": spec["scope"], "state": state,
+        })
+    if pid == "tiktok":
+        return "https://www.tiktok.com/v2/auth/authorize/?" + q({
+            "client_key": cid, "scope": spec["scope"], "response_type": "code",
+            "redirect_uri": ruri, "state": state,
+        })
+    if pid == "x":
+        challenge = _b64e(hashlib.sha256(verifier.encode("ascii")).digest())
+        return "https://twitter.com/i/oauth2/authorize?" + q({
+            "response_type": "code", "client_id": cid, "redirect_uri": ruri,
+            "scope": spec["scope"], "state": state,
+            "code_challenge": challenge, "code_challenge_method": "S256",
+        })
+    if pid == "reddit":
+        return "https://www.reddit.com/api/v1/authorize?" + q({
+            "client_id": cid, "response_type": "code", "state": state,
+            "redirect_uri": ruri, "duration": "permanent", "scope": spec["scope"],
+        })
+    raise RuntimeError(f"unknown provider {pid}")
+
+
+def _http_json(url: str, data: Optional[dict] = None, headers: Optional[dict] = None) -> dict:
+    body = urllib.parse.urlencode(data).encode("utf-8") if data is not None else None
+    req = urllib.request.Request(url, data=body, method="POST" if body else "GET")
+    req.add_header("Accept", "application/json")
+    req.add_header("User-Agent", OAUTH_UA)
+    if body:
+        req.add_header("Content-Type", "application/x-www-form-urlencoded")
+    for key, value in (headers or {}).items():
+        req.add_header(key, value)
+    try:
+        with urllib.request.urlopen(req, timeout=25) as resp:
+            raw = resp.read().decode("utf-8", "replace")
+    except urllib.error.HTTPError as exc:
+        raw = exc.read().decode("utf-8", "replace")
+        raise RuntimeError(f"provider said {exc.code}: {raw[:200]}") from exc
+    try:
+        return json.loads(raw or "{}")
+    except Exception as exc:  # noqa: BLE001
+        raise RuntimeError(f"provider returned non-JSON: {raw[:160]}") from exc
+
+
+def _basic(cid: str, sec: str) -> str:
+    return "Basic " + base64.b64encode(f"{cid}:{sec}".encode("utf-8")).decode("ascii")
+
+
+def _oauth_identity(pid: str, request: Request, code: str, verifier: str) -> dict:
+    """Trade the code for a token and read back who this really is."""
+    cid, sec = _provider_creds(pid)
+    ruri = _redirect_uri(request, pid)
+    if pid == "google":
+        tok = _http_json("https://oauth2.googleapis.com/token", {
+            "grant_type": "authorization_code", "code": code, "client_id": cid,
+            "client_secret": sec, "redirect_uri": ruri,
+        })
+        info = _http_json("https://openidconnect.googleapis.com/v1/userinfo",
+                          headers={"Authorization": "Bearer " + str(tok.get("access_token") or "")})
+        return {"sub": info.get("sub"), "name": info.get("name"),
+                "handle": (info.get("email") or "").split("@")[0],
+                "email": info.get("email"), "avatar": info.get("picture")}
+    if pid == "facebook":
+        tok = _http_json("https://graph.facebook.com/v19.0/oauth/access_token?" + urllib.parse.urlencode({
+            "client_id": cid, "client_secret": sec, "redirect_uri": ruri, "code": code,
+        }))
+        info = _http_json("https://graph.facebook.com/v19.0/me?" + urllib.parse.urlencode({
+            "fields": "id,name,email,picture.type(large)",
+            "access_token": str(tok.get("access_token") or ""),
+        }))
+        pic = (((info.get("picture") or {}).get("data")) or {}).get("url")
+        return {"sub": info.get("id"), "name": info.get("name"), "handle": info.get("name"),
+                "email": info.get("email"), "avatar": pic}
+    if pid == "instagram":
+        tok = _http_json("https://api.instagram.com/oauth/access_token", {
+            "client_id": cid, "client_secret": sec, "grant_type": "authorization_code",
+            "redirect_uri": ruri, "code": code,
+        })
+        if isinstance(tok, list):
+            tok = tok[0] if tok else {}
+        info = _http_json("https://graph.instagram.com/me?" + urllib.parse.urlencode({
+            "fields": "id,username,account_type",
+            "access_token": str(tok.get("access_token") or ""),
+        }))
+        return {"sub": info.get("id") or tok.get("user_id"), "name": info.get("username"),
+                "handle": info.get("username"), "email": None, "avatar": None}
+    if pid == "tiktok":
+        tok = _http_json("https://open.tiktokapis.com/v2/oauth/token/", {
+            "client_key": cid, "client_secret": sec, "code": code,
+            "grant_type": "authorization_code", "redirect_uri": ruri,
+        })
+        info = _http_json(
+            "https://open.tiktokapis.com/v2/user/info/?"
+            + urllib.parse.urlencode({"fields": "open_id,union_id,display_name,username,avatar_url"}),
+            headers={"Authorization": "Bearer " + str(tok.get("access_token") or "")})
+        who = ((info.get("data") or {}).get("user")) or {}
+        return {"sub": who.get("open_id") or tok.get("open_id"),
+                "name": who.get("display_name"),
+                "handle": who.get("username") or who.get("display_name"),
+                "email": None, "avatar": who.get("avatar_url")}
+    if pid == "x":
+        tok = _http_json("https://api.twitter.com/2/oauth2/token", {
+            "grant_type": "authorization_code", "code": code, "redirect_uri": ruri,
+            "code_verifier": verifier, "client_id": cid,
+        }, {"Authorization": _basic(cid, sec)})
+        info = _http_json(
+            "https://api.twitter.com/2/users/me?"
+            + urllib.parse.urlencode({"user.fields": "profile_image_url,name,username"}),
+            headers={"Authorization": "Bearer " + str(tok.get("access_token") or "")})
+        who = info.get("data") or {}
+        return {"sub": who.get("id"), "name": who.get("name"), "handle": who.get("username"),
+                "email": None, "avatar": who.get("profile_image_url")}
+    if pid == "reddit":
+        tok = _http_json("https://www.reddit.com/api/v1/access_token", {
+            "grant_type": "authorization_code", "code": code, "redirect_uri": ruri,
+        }, {"Authorization": _basic(cid, sec)})
+        info = _http_json("https://oauth.reddit.com/api/v1/me", headers={
+            "Authorization": "Bearer " + str(tok.get("access_token") or ""),
+            "User-Agent": OAUTH_UA,
+        })
+        avatar = (info.get("icon_img") or "").split("?")[0] or None
+        return {"sub": info.get("id"), "name": info.get("name"), "handle": info.get("name"),
+                "email": info.get("email"), "avatar": avatar}
+    raise RuntimeError(f"unknown provider {pid}")
+
+
+def _uid_for(pid: str, sub: str) -> str:
+    """One social account -> one stable local id, forever."""
+    return str(uuid.uuid5(uuid.NAMESPACE_URL, f"grabnova:{pid}:{sub}"))
+
+
+# ============================================================
+#  PYDANTIC MODELS used by the API
 # ============================================================
 class ExtractReq(BaseModel):
     url: str
-
-
-class SignupReq(BaseModel):
-    email: str
-    username: str
-
-
-class VerifyReq(BaseModel):
-    email: str
-    code: str
-    username: Optional[str] = None
-
-
-class LoginReq(BaseModel):
-    identifier: str
-    password: str
-
-
-class PasswordReq(BaseModel):
-    password: str
-    username: Optional[str] = None
 
 
 class ProfileReq(BaseModel):
@@ -246,338 +514,198 @@ class ProfileReq(BaseModel):
     avatar_url: Optional[str] = None
 
 
-class SessionReq(BaseModel):
-    access_token: str
-    refresh_token: Optional[str] = None
-    username: Optional[str] = None
-
-
-class EmailReq(BaseModel):
-    email: str
-
-
-class UsernameReq(BaseModel):
-    username: str
-
-
 # ============================================================
-#  AUTH ENDPOINTS
+#  SIGN-IN ROUTES
 # ============================================================
-USERNAME_RE = re.compile(r"^[a-z0-9._]{3,24}$")
-EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
-
-
-@app.post("/api/auth/check-username")
-async def auth_check_username(payload: UsernameReq):
-    username = (payload.username or "").strip().lower()
-    if not USERNAME_RE.match(username):
-        return JSONResponse({"available": False, "valid": False, "message": "3-24 letters, numbers, dot or underscore."})
-    ok = await asyncio.get_event_loop().run_in_executor(None, _username_available, username)
-    return JSONResponse({"available": ok, "valid": True})
-
-
-@app.post("/api/auth/signup")
-async def auth_signup(payload: SignupReq):
-    email = (payload.email or "").strip().lower()
-    username = (payload.username or "").strip().lower()
-    if not EMAIL_RE.match(email):
-        return JSONResponse({"ok": False, "message": "Please enter a valid email address."}, status_code=400)
-    if not USERNAME_RE.match(username):
-        return JSONResponse({"ok": False, "message": "Username must be 3-24 letters, numbers, dot or underscore."}, status_code=400)
-    available = await asyncio.get_event_loop().run_in_executor(None, _username_available, username)
-    if not available:
-        return JSONResponse({"ok": False, "message": "This username is already taken. Try another."}, status_code=400)
-
-    status, data = await asyncio.get_event_loop().run_in_executor(
-        None,
-        lambda: sb_request("POST", "/auth/v1/otp", {"email": email, "create_user": True, "data": {"username": username}}),
+@app.get("/auth/{provider}")
+async def oauth_start(provider: str, request: Request, next: str = Query("/")):
+    global _cookie_secure_flag
+    pid = provider.lower()
+    if pid not in OAUTH_PROVIDERS:
+        return RedirectResponse("/login?error=" + quote("Unknown sign-in provider"), status_code=302)
+    if not _provider_ready(pid):
+        label = OAUTH_PROVIDERS[pid]["label"]
+        return RedirectResponse("/login?error=" + quote(
+            f"{label} sign-in is not configured yet. Add its client id and secret first."),
+            status_code=302)
+    state = secrets.token_urlsafe(24)
+    verifier = secrets.token_urlsafe(48)
+    target = "/" + (next or "/").lstrip("/")
+    if not target.startswith("/") or target.startswith("//"):
+        target = "/"
+    _cookie_secure_flag = _cookie_secure(request)
+    resp = RedirectResponse(_authorize_url(pid, request, state, verifier), status_code=302)
+    resp.set_cookie(
+        GN_OAUTH,
+        _sign({"state": state, "pid": pid, "verifier": verifier, "next": target,
+               "exp": int(time.time()) + OAUTH_TTL}),
+        max_age=OAUTH_TTL, httponly=True, samesite="lax", secure=_cookie_secure_flag, path="/",
     )
-    # Always report success to avoid account enumeration.
-    return JSONResponse({"ok": True, "message": "Verification code sent to your email."})
+    return resp
 
 
-@app.post("/api/auth/resend")
-async def auth_resend(payload: EmailReq):
-    email = (payload.email or "").strip().lower()
-    if not EMAIL_RE.match(email):
-        return JSONResponse({"ok": False, "message": "Invalid email."}, status_code=400)
-    await asyncio.get_event_loop().run_in_executor(
-        None, lambda: sb_request("POST", "/auth/v1/otp", {"email": email, "create_user": True})
-    )
-    return JSONResponse({"ok": True, "message": "A new code has been sent."})
+@app.get("/auth/{provider}/callback")
+async def oauth_callback(provider: str, request: Request, code: str = Query(""),
+                         state: str = Query(""), error: str = Query(""),
+                         error_description: str = Query("")):
+    global _cookie_secure_flag
+    pid = provider.lower()
+    _cookie_secure_flag = _cookie_secure(request)
+    label = (OAUTH_PROVIDERS.get(pid) or {}).get("label", pid.title())
+
+    def _fail(message: str):
+        resp = RedirectResponse("/login?error=" + quote(message[:180]), status_code=302)
+        resp.delete_cookie(GN_OAUTH, path="/")
+        return resp
+
+    if error:
+        return _fail(f"{label}: {error_description or error}")
+    pending = _unsign(request.cookies.get(GN_OAUTH) or "")
+    if not pending or pending.get("pid") != pid or not state \
+            or not hmac.compare_digest(str(pending.get("state") or ""), state):
+        return _fail("That sign-in link expired or was tampered with. Please try again.")
+    if not code:
+        return _fail("The provider did not return a login code.")
+    if not _provider_ready(pid):
+        return _fail(f"{label} sign-in is not configured yet.")
+
+    loop = asyncio.get_event_loop()
+    try:
+        who = await loop.run_in_executor(
+            None, _oauth_identity, pid, request, code, str(pending.get("verifier") or ""))
+    except Exception as exc:  # noqa: BLE001
+        _log(f"oauth: {pid} exchange failed: {type(exc).__name__}: {str(exc)[:160]}")
+        return _fail(f"{label} did not complete the sign-in. Please try again.")
+
+    sub = str(who.get("sub") or "").strip()
+    if not sub:
+        return _fail(f"{label} did not share an account id.")
+    uid = _uid_for(pid, sub)
+    handle = _clean_handle(str(who.get("handle") or "")) or _clean_handle(str(who.get("name") or ""))
+    prof = None
+    try:
+        prof = await loop.run_in_executor(None, _ensure_profile, uid, handle, str(who.get("name") or ""))
+    except Exception as exc:  # noqa: BLE001
+        _log(f"oauth: profile sync skipped: {type(exc).__name__}: {str(exc)[:120]}")
+    username = (prof or {}).get("username") or handle or ("user_" + re.sub(r"[^a-z0-9]", "", uid)[:10])
+
+    ident = {
+        "uid": uid, "provider": pid, "sub": sub, "handle": handle,
+        "name": who.get("name") or username, "email": who.get("email"),
+        "avatar": who.get("avatar"), "username": username,
+        "bio": (prof or {}).get("bio") or "",
+        "color": (prof or {}).get("avatar_color") or "",
+        "iat": int(time.time()), "exp": int(time.time()) + SESSION_TTL,
+    }
+    target = str(pending.get("next") or "/")
+    if not target.startswith("/") or target.startswith("//"):
+        target = "/"
+    resp = RedirectResponse(target, status_code=302)
+    _set_session(resp, ident, request)
+    resp.delete_cookie(GN_OAUTH, path="/")
+    _log(f"oauth: {pid} sign-in ok for uid={uid[:8]}")
+    return resp
 
 
-@app.post("/api/auth/verify")
-async def auth_verify(payload: VerifyReq):
-    email = (payload.email or "").strip().lower()
-    code = (payload.code or "").strip()
-    if not email or not code:
-        return JSONResponse({"ok": False, "message": "Email and code are required."}, status_code=400)
-    def _do_verify(vtype):
-        return sb_request("POST", "/auth/v1/verify", {"type": vtype, "email": email, "token": code})
-
-    status, data = await asyncio.get_event_loop().run_in_executor(None, lambda: _do_verify("email"))
-    if status != 200 or not data.get("access_token"):
-        # Codes sent to already-verified users come from the magic-link flow.
-        status2, data2 = await asyncio.get_event_loop().run_in_executor(None, lambda: _do_verify("magiclink"))
-        if status2 == 200 and data2.get("access_token"):
-            status, data = status2, data2
-    if status != 200 or not data.get("access_token"):
-        msg = data.get("msg") or data.get("message") or data.get("error_description") or "Invalid or expired code."
-        return JSONResponse({"ok": False, "message": str(msg)[:200]}, status_code=400)
-    user = data.get("user") or {}
-    # Make sure profile row exists (trigger normally handles this).
-    uid = user.get("id")
-    meta_username = ((user.get("user_metadata") or {}).get("username") or "").strip().lower()
-    if uid:
-        def _ensure_profile():
-            prof = _profile_get(uid)
-            if prof is None:
-                uname = meta_username or ("user_" + re.sub(r"[^a-z0-9]", "", (uid or ""))[:10])
-                sb_request(
-                    "POST",
-                    "/rest/v1/profiles",
-                    {"id": uid, "username": uname},
-                    service=True,
-                )
-                prof = _profile_get(uid)
-            final_u = _apply_username(uid, payload.username, (prof or {}).get("username"))
-            if final_u != (prof or {}).get("username"):
-                prof = _profile_get(uid)
-            return prof
-        prof = await asyncio.get_event_loop().run_in_executor(None, _ensure_profile)
-    else:
-        prof = None
-    needs_password = not ((user.get("user_metadata") or {}).get("password_set"))
-    resp = JSONResponse({"ok": True, "needs_password": bool(needs_password), "username": (prof or {}).get("username") or meta_username})
-    return _set_auth_cookies(resp, data)
-
-
-@app.post("/api/auth/login-code")
-async def auth_login_code(payload: EmailReq):
-    email = (payload.email or "").strip().lower()
-    if not EMAIL_RE.match(email):
-        return JSONResponse({"ok": False, "message": "Enter a valid email address."}, status_code=400)
-    status, data = await asyncio.get_event_loop().run_in_executor(
-        None, lambda: sb_request("POST", "/auth/v1/otp", {"email": email, "create_user": False})
-    )
-    if status not in (200, 201):
-        message = data.get("msg") or data.get("message") or "Could not send sign-in code. Check the email and try again."
-        return JSONResponse({"ok": False, "message": str(message)[:180]}, status_code=400)
-    return JSONResponse({"ok": True, "message": "Sign-in code sent."})
-
-
-@app.post("/api/auth/login-verify")
-async def auth_login_verify(payload: VerifyReq):
-    email = (payload.email or "").strip().lower()
-    code = (payload.code or "").strip()
-    if not EMAIL_RE.match(email) or not code:
-        return JSONResponse({"ok": False, "message": "Enter your email and verification code."}, status_code=400)
-    status, data = await asyncio.get_event_loop().run_in_executor(
-        None, lambda: sb_request("POST", "/auth/v1/verify", {"type": "email", "email": email, "token": code})
-    )
-    if status != 200 or not data.get("access_token"):
-        status, data = await asyncio.get_event_loop().run_in_executor(
-            None, lambda: sb_request("POST", "/auth/v1/verify", {"type": "magiclink", "email": email, "token": code})
-        )
-    if status != 200 or not data.get("access_token"):
-        msg = data.get("msg") or data.get("message") or "Invalid or expired code."
-        return JSONResponse({"ok": False, "message": str(msg)[:180]}, status_code=400)
-    user = data.get("user") or {}
-    uid = user.get("id")
-    prof = await asyncio.get_event_loop().run_in_executor(None, _profile_get, uid) if uid else None
-    resp = JSONResponse({"ok": True, "username": (prof or {}).get("username") or ((user.get("user_metadata") or {}).get("username"))})
-    return _set_auth_cookies(resp, data)
-
-
-@app.post("/api/auth/login")
-async def auth_login(payload: LoginReq):
-    identifier = (payload.identifier or "").strip()
-    password = payload.password or ""
-    if not identifier or not password:
-        return JSONResponse({"ok": False, "message": "Please fill in all fields."}, status_code=400)
-    email = identifier.lower()
-    if "@" not in identifier:
-        email = await asyncio.get_event_loop().run_in_executor(None, _find_email_by_username, identifier.lower())
-        if not email:
-            return JSONResponse({"ok": False, "message": "Incorrect username or password."}, status_code=400)
-    status, data = await asyncio.get_event_loop().run_in_executor(
-        None,
-        lambda: sb_request("POST", "/auth/v1/token?grant_type=password", {"email": email, "password": password}),
-    )
-    if status != 200 or not data.get("access_token"):
-        msg = data.get("message") or data.get("error_description") or data.get("msg") or ""
-        if "Invalid login credentials" in str(msg) or "invalid" in str(msg).lower():
-            msg = "Incorrect username or password."
-        elif "not confirmed" in str(msg).lower() or "confirm" in str(msg).lower():
-            msg = "Please verify your email first."
-        return JSONResponse({"ok": False, "message": str(msg)[:200]}, status_code=400)
-    user = data.get("user") or {}
-    uid = user.get("id")
-    prof = await asyncio.get_event_loop().run_in_executor(None, _profile_get, uid) if uid else None
-    resp = JSONResponse({"ok": True, "username": (prof or {}).get("username")})
-    return _set_auth_cookies(resp, data)
+@app.get("/api/auth/providers")
+async def auth_providers(request: Request):
+    base = _public_base(request)
+    return {
+        "ok": True,
+        "providers": [
+            {
+                "id": pid,
+                "label": OAUTH_PROVIDERS[pid]["label"],
+                "hint": OAUTH_PROVIDERS[pid]["hint"],
+                "configured": _provider_ready(pid),
+                "start": f"/auth/{pid}",
+                "callback": f"{base}/auth/{pid}/callback",
+            }
+            for pid in PROVIDER_ORDER
+        ],
+        "any_configured": any(_provider_ready(p) for p in PROVIDER_ORDER),
+    }
 
 
 @app.post("/api/auth/logout")
-async def auth_logout(request: Request, background_tasks: BackgroundTasks):
-    at = request.cookies.get(GN_AT)
-    if at:
-        # Return immediately while revoking the Supabase token in the background.
-        background_tasks.add_task(sb_request, "POST", "/auth/v1/logout", None, at)
-    resp = JSONResponse({"ok": True})
-    return _clear_auth_cookies(resp)
+async def auth_logout():
+    return _drop_session(JSONResponse({"ok": True}))
+
+
+@app.get("/logout")
+async def logout_page():
+    return _drop_session(RedirectResponse("/", status_code=302))
 
 
 @app.get("/api/auth/me")
 async def auth_me(request: Request):
-    user, tokens = await _get_session_user(request)
-    if not user:
+    ident = _unsign(request.cookies.get(GN_SESSION) or "")
+    if not ident:
         return _auth_json_error()
-    uid = user.get("id")
+    uid = str(ident.get("uid") or "")
     prof = await asyncio.get_event_loop().run_in_executor(None, _profile_get, uid) if uid else None
-    resp = JSONResponse({
+    return JSONResponse({
         "ok": True,
         "user": {
             "id": uid,
-            "email": user.get("email"),
-            "username": (prof or {}).get("username") or ((user.get("user_metadata") or {}).get("username")),
-            "nickname": ((user.get("user_metadata") or {}).get("nickname") or ""),
-            "avatar_url": ((user.get("user_metadata") or {}).get("avatar_url") or ""),
-            "bio": (prof or {}).get("bio") or "",
-            "avatar_color": (prof or {}).get("avatar_color") or "#00a859",
-            "password_set": bool((prof or {}).get("password_set") or (user.get("user_metadata") or {}).get("password_set")),
+            "email": ident.get("email"),
+            "username": (prof or {}).get("username") or ident.get("username"),
+            "nickname": ident.get("name") or "",
+            "avatar_url": ident.get("avatar") or "",
+            "bio": (prof or {}).get("bio") if prof is not None else (ident.get("bio") or ""),
+            "avatar_color": (prof or {}).get("avatar_color") or (ident.get("color") or "#00a859"),
             "created_at": (prof or {}).get("created_at"),
+            "provider": ident.get("provider"),
+            "provider_handle": ident.get("handle"),
+            "profiles_ready": _profiles_ready(),
         },
     })
-    if tokens:
-        _set_auth_cookies(resp, tokens)
-    return resp
-
-
-@app.post("/api/auth/set-password")
-async def auth_set_password(request: Request, payload: PasswordReq):
-    user, tokens = await _get_session_user(request)
-    if not user:
-        return _auth_json_error()
-    password = payload.password or ""
-    if len(password) < 8:
-        return JSONResponse({"ok": False, "message": "Password must be at least 8 characters."}, status_code=400)
-    # Allow setting the username here when it is still the auto-generated fallback.
-    if payload.username:
-        cur_prof = await asyncio.get_event_loop().run_in_executor(None, _profile_get, str(user.get("id")))
-        await asyncio.get_event_loop().run_in_executor(
-            None, lambda: _apply_username(str(user.get("id")), payload.username, (cur_prof or {}).get("username"))
-        )
-    at = (tokens or {}).get("access_token") or request.cookies.get(GN_AT)
-    status, data = await asyncio.get_event_loop().run_in_executor(
-        None,
-        lambda: sb_request("PUT", "/auth/v1/user", {"password": password, "data": {"password_set": True}}, token=at),
-    )
-    if status != 200:
-        msg = data.get("message") or data.get("msg") or "Could not set password."
-        return JSONResponse({"ok": False, "message": str(msg)[:200]}, status_code=400)
-    uid = user.get("id")
-    await asyncio.get_event_loop().run_in_executor(
-        None, lambda: sb_request("PATCH", f"/rest/v1/profiles?id=eq.{quote(str(uid))}", {"password_set": True}, service=True)
-    )
-    resp = JSONResponse({"ok": True})
-    if tokens:
-        _set_auth_cookies(resp, tokens)
-    return resp
 
 
 @app.post("/api/auth/update-profile")
 async def auth_update_profile(request: Request, payload: ProfileReq):
-    user, tokens = await _get_session_user(request)
-    if not user:
+    ident = _unsign(request.cookies.get(GN_SESSION) or "")
+    if not ident:
         return _auth_json_error()
-    uid = str(user.get("id"))
-    updates = {}
+    uid = str(ident.get("uid") or "")
+    changes: dict = {}
     if payload.bio is not None:
-        updates["bio"] = payload.bio[:150]
-    if payload.avatar_color and re.match(r"^#[0-9a-fA-F]{6}$", payload.avatar_color):
-        updates["avatar_color"] = payload.avatar_color
-    meta = dict(user.get("user_metadata") or {})
-    if payload.username is not None:
-        username = payload.username.strip().lower()
-        if not USERNAME_RE.match(username):
-            return JSONResponse({"ok": False, "message": "Username must be 3–24 characters: letters, numbers, dot or underscore."}, status_code=400)
-        current = (meta.get("username") or "").strip().lower()
-        prof = await asyncio.get_event_loop().run_in_executor(None, _profile_get, uid)
-        current = ((prof or {}).get("username") or current).strip().lower()
-        if username != current:
-            available = await asyncio.get_event_loop().run_in_executor(None, _username_available, username)
-            if not available:
-                return JSONResponse({"ok": False, "message": "That username is already taken."}, status_code=409)
-            updates["username"] = username
-        meta["username"] = username
+        changes["bio"] = (payload.bio or "")[:150]
+
+    def _save() -> Optional[str]:
+        current = (ident.get("username") or "")
+        final = _apply_username(uid, payload.username, current)
+        if final != current:
+            ident["username"] = final
+        if _profiles_ready() and changes:
+            sb_request("PATCH", f"/rest/v1/profiles?id=eq.{quote(uid)}", changes, service=True)
+        return final
+
+    final_username = await asyncio.get_event_loop().run_in_executor(None, _save)
     if payload.nickname is not None:
-        meta["nickname"] = payload.nickname.strip()[:40]
+        ident["name"] = (payload.nickname or "").strip()[:40] or ident.get("name")
     if payload.avatar_url is not None:
-        avatar = payload.avatar_url.strip()
-        if avatar and (not avatar.startswith("data:image/jpeg;base64,") or len(avatar) > 120000):
-            return JSONResponse({"ok": False, "message": "Please choose a smaller JPEG profile photo."}, status_code=400)
-        meta["avatar_url"] = avatar
-    if updates:
-        status, data = await asyncio.get_event_loop().run_in_executor(
-            None, lambda: sb_request("PATCH", f"/rest/v1/profiles?id=eq.{quote(uid)}", updates, service=True)
-        )
-        if status not in (200, 204):
-            return JSONResponse({"ok": False, "message": "Could not update profile. Try again."}, status_code=502)
-    if payload.nickname is not None or payload.avatar_url is not None or payload.username is not None:
-        status, data = await asyncio.get_event_loop().run_in_executor(
-            None, lambda: sb_request("PUT", f"/auth/v1/admin/users/{quote(uid)}", {"user_metadata": meta}, service=True)
-        )
-        if status != 200:
-            return JSONResponse({"ok": False, "message": "Could not update account details. Try again."}, status_code=502)
-    resp = JSONResponse({"ok": True, "username": meta.get("username"), "nickname": meta.get("nickname")})
-    if tokens:
-        _set_auth_cookies(resp, tokens)
+        ident["avatar"] = (payload.avatar_url or "").strip()[:400] or ident.get("avatar")
+    if payload.avatar_color:
+        color = (payload.avatar_color or "").strip()
+        if re.fullmatch(r"#[0-9a-fA-F]{6}", color):
+            ident["color"] = color
+            if _profiles_ready():
+                sb_request("PATCH", f"/rest/v1/profiles?id=eq.{quote(uid)}",
+                           {"avatar_color": color}, service=True)
+    ident["exp"] = int(time.time()) + SESSION_TTL
+    if final_username:
+        ident["username"] = final_username
+    resp = JSONResponse({"ok": True, "username": ident.get("username"),
+                         "nickname": ident.get("name") or "",
+                         "avatar_url": ident.get("avatar") or "",
+                         "avatar_color": ident.get("color") or "#00a859"})
+    _set_session(resp, ident, request)
     return resp
 
 
-@app.post("/api/auth/session")
-async def auth_session(payload: SessionReq):
-    """Accept tokens from a magic-link / OAuth-style redirect (#fragment) and store as cookies."""
-    if not payload.access_token:
-        return JSONResponse({"ok": False, "message": "Missing token."}, status_code=400)
-    status, user = await asyncio.get_event_loop().run_in_executor(
-        None, lambda: sb_request("GET", "/auth/v1/user", token=payload.access_token)
-    )
-    if status != 200 or not user.get("id"):
-        return JSONResponse({"ok": False, "message": "Invalid or expired link."}, status_code=400)
-    session = {"access_token": payload.access_token, "refresh_token": payload.refresh_token}
-    # Ensure profile
-    uid = user["id"]
-    meta_username = ((user.get("user_metadata") or {}).get("username") or "").strip().lower()
-    def _ensure():
-        if _profile_get(uid) is None:
-            uname = meta_username or ("user_" + re.sub(r"[^a-z0-9]", "", uid)[:10])
-            sb_request("POST", "/rest/v1/profiles", {"id": uid, "username": uname}, service=True)
-        prof = _profile_get(uid)
-        _apply_username(uid, payload.username, (prof or {}).get("username"))
-    await asyncio.get_event_loop().run_in_executor(None, _ensure)
-    needs_password = not ((user.get("user_metadata") or {}).get("password_set"))
-    resp = JSONResponse({"ok": True, "needs_password": bool(needs_password)})
-    return _set_auth_cookies(resp, session)
-
-
-@app.get("/auth/google")
-async def auth_google():
-    callback = "https://grabnova.vercel.app/auth/callback"
-    target = f"{SUPABASE_URL}/auth/v1/authorize?provider=google&redirect_to={quote(callback, safe='')}"
-    return RedirectResponse(url=target, status_code=302)
-
-
-@app.get("/auth/callback", response_class=HTMLResponse)
-async def auth_callback():
-    path = TEMPLATES_DIR / "callback.html"
-    return HTMLResponse(path.read_text(encoding="utf-8") if path.exists() else "<h2>Processing sign-in...</h2>")
-
-
 # ============================================================
-#  AUTH PAGES
+#  PAGES
 # ============================================================
 def _page(name: str) -> HTMLResponse:
     p = TEMPLATES_DIR / name
@@ -591,24 +719,20 @@ async def page_login():
     return _page("login.html")
 
 
-@app.get("/signup", response_class=HTMLResponse)
-async def page_signup():
-    return _page("signup.html")
-
-
-@app.get("/verify", response_class=HTMLResponse)
-async def page_verify():
-    return _page("verify.html")
-
-
-@app.get("/setup", response_class=HTMLResponse)
-async def page_setup():
-    return _page("setup.html")
-
-
 @app.get("/profile", response_class=HTMLResponse)
 async def page_profile():
     return _page("profile.html")
+
+
+# The old email/password pages are gone; keep the URLs alive so bookmarks and
+# older shared links do not 404.
+@app.get("/signup")
+@app.get("/verify")
+@app.get("/setup")
+async def page_legacy_auth():
+    return RedirectResponse("/login", status_code=302)
+
+
 
 
 # ============================================================
@@ -2772,7 +2896,7 @@ async def index():
 
 @app.post("/api/extract")
 async def extract_api(request: Request, payload: ExtractReq):
-    user, tokens = await _get_session_user(request)
+    user, _tokens = await _get_session_user(request)
     if not user:
         return _auth_json_error()
     url = (payload.url or "").strip()
@@ -2788,20 +2912,14 @@ async def extract_api(request: Request, payload: ExtractReq):
                           "region-locked)." if unavailable else
                           "YouTube relay is busy right now - please try again in a moment."},
                 status_code=404 if unavailable else 502)
-            if tokens:
-                _set_auth_cookies(resp, tokens)
             return resp
         resp = JSONResponse(_yt_payload(url, info))
-        if tokens:
-            _set_auth_cookies(resp, tokens)
         return resp
 
     try:
         loop = asyncio.get_event_loop()
         info = await loop.run_in_executor(None, get_video_info, url)
         resp = JSONResponse(info)
-        if tokens:
-            _set_auth_cookies(resp, tokens)
         return resp
     except yt_dlp.utils.DownloadError as e:
         msg = str(e)
@@ -2818,8 +2936,6 @@ async def extract_api(request: Request, payload: ExtractReq):
                 relayed = None
             if relayed:
                 resp = JSONResponse(relayed)
-                if tokens:
-                    _set_auth_cookies(resp, tokens)
                 return resp
             if _relay_reason == "unavailable":
                 return JSONResponse(
@@ -2835,8 +2951,6 @@ async def extract_api(request: Request, payload: ExtractReq):
                 relayed = None
             if relayed:
                 resp = JSONResponse(relayed)
-                if tokens:
-                    _set_auth_cookies(resp, tokens)
                 return resp
         if bot:
             try:
@@ -2854,8 +2968,6 @@ async def extract_api(request: Request, payload: ExtractReq):
                 if proxied:
                     try:
                         resp = JSONResponse(_info_to_payload(proxied, url))
-                        if tokens:
-                            _set_auth_cookies(resp, tokens)
                         return resp
                     except Exception:  # noqa: BLE001
                         pass
@@ -2867,8 +2979,6 @@ async def extract_api(request: Request, payload: ExtractReq):
                 mirrored = None
             if mirrored:
                 resp = JSONResponse(mirrored)
-                if tokens:
-                    _set_auth_cookies(resp, tokens)
                 return resp
         if bot:
             msg = ("YouTube is asking for a bot-check from our servers right now. "
@@ -2880,7 +2990,7 @@ async def extract_api(request: Request, payload: ExtractReq):
 
 @app.post("/grabnova.php")
 async def grabnova_form_endpoint(request: Request, url_input: str = Form(..., alias="sf_url")):
-    user, tokens = await _get_session_user(request)
+    user, _tokens = await _get_session_user(request)
     if not user:
         return _auth_json_error()
     url = (url_input or "").strip()
@@ -2902,7 +3012,7 @@ async def download_video(
     is_audio: bool = Query(False, description="Convert to MP3 audio only"),
     title: Optional[str] = Query("video", description="Video title for download"),
 ):
-    user, tokens = await _get_session_user(request)
+    user, _tokens = await _get_session_user(request)
     if not user:
         # Browser navigation (anchor click) -> redirect to login
         return RedirectResponse(url="/login?next=/", status_code=302)
@@ -3063,6 +3173,12 @@ async def health():
         "proxy": bool(PROXY_URL),
         "relay": GN_RELAY or None,
         "cookies": {"lines": cookie_lines, "http_only": cookie_http_only},
+        "auth": {
+            "mode": "oauth",
+            "profiles_store": "supabase" if _profiles_ready() else "session-cookie",
+            "providers": {pid: _provider_ready(pid) for pid in PROVIDER_ORDER},
+            "base_url": os.environ.get("GN_PUBLIC_BASE_URL") or None,
+        },
     }
 
 
