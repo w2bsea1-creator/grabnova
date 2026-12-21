@@ -1527,7 +1527,7 @@ def _relay_failure(exc: Exception, body_text: Optional[str] = None) -> str:
 _RELAY_WINDOW = 1024 * 1024
 _RELAY_WINDOW_STEPS = (1024 * 1024, 512 * 1024, 256 * 1024,
                        64 * 1024, 16 * 1024)
-APP_REV = "pot-13"
+APP_REV = "pot-15"
 
 
 _grab_state: dict = {"checked": 0.0, "ready": False}
@@ -1552,6 +1552,7 @@ def _relay_grab_ready() -> bool:
 
 _yt_pot_cache: dict = {}
 _yt_vd_cache: dict = {"at": 0.0, "vd": ""}
+_yt_pot_note: str = ""
 
 
 def _relay_visitor() -> str:
@@ -1566,8 +1567,11 @@ def _relay_visitor() -> str:
         try:
             # _http_json carries a browser user agent: Cloudflare answers 403 to
             # the default "Python-urllib" one, which silently cost us every token.
-            blob = _http_json(f"{GN_RELAY}/vd?t={int(time.time())}{attempt}", timeout=12) or {}
-            vd = str(blob.get("visitor") or "")
+            blob = _http_json(f"{GN_RELAY}/vd?t={int(time.time())}{attempt}", timeout=10) or {}
+            # The Worker answers percent-encoded ("%3D%3D" for "=="), and the
+            # token provider refuses an id in that shape - which is exactly how a
+            # minted token silently became no token.
+            vd = urllib.parse.unquote(str(blob.get("visitor") or ""))
         except Exception as exc:  # noqa: BLE001
             _log(f"vd: {type(exc).__name__}: {str(exc)[:120]}")
             vd = ""
@@ -1583,7 +1587,9 @@ def _yt_pot(video_id: str) -> tuple:
     The token is what lifts the ~1 MB per-URL cap and the "sign in to confirm
     you're not a bot" refusal. Returns (token, visitor_id).
     """
+    global _yt_pot_note
     if not video_id or _pot_mode() != "script" or not POT_SCRIPT_MAIN.exists():
+        _yt_pot_note = f"skip: mode={_pot_mode() or 'none'}"
         return "", ""
     vd = _relay_visitor()
     hit = _yt_pot_cache.get(video_id)
@@ -1591,6 +1597,7 @@ def _yt_pot(video_id: str) -> tuple:
     # token bound to the Worker's own visitor is what actually clears the bot
     # check, so re-mint once the id shows up.
     if hit and hit[0] > time.time() and (hit[2] or not vd):
+        _yt_pot_note = f"cached vd={'yes' if hit[2] else 'no'}"
         return hit[1], hit[2]
     node = _js_runtime().get("path") or "node"
     env = dict(os.environ)
@@ -1603,6 +1610,7 @@ def _yt_pot(video_id: str) -> tuple:
         proc = subprocess.run(cmd, cwd=str(POT_SCRIPT_HOME), capture_output=True,
                               text=True, timeout=90, env=env)
     except Exception as exc:  # noqa: BLE001
+        _yt_pot_note = f"generation failed: {type(exc).__name__}: {str(exc)[:120]}"
         _log(f"pot: generation failed: {type(exc).__name__}: {str(exc)[:120]}")
         return "", vd
     for line in (proc.stdout or "").splitlines():
@@ -1617,11 +1625,13 @@ def _yt_pot(video_id: str) -> tuple:
         if token:
             break
     if token:
+        _yt_pot_note = f"minted vd={'yes' if vd else 'no'}"
         if len(_yt_pot_cache) > 60:
             _yt_pot_cache.clear()
         _yt_pot_cache[video_id] = (time.time() + 1800, token, vd)
         _log(f"pot: minted for {video_id} (visitor {'yes' if vd else 'no'})")
     else:
+        _yt_pot_note = f"no token (rc={proc.returncode}): {(proc.stderr or proc.stdout or '')[-160:]}"
         _log(f"pot: no token in output ({proc.returncode}): {(proc.stdout or '')[-120:]!r}")
     return token, vd
 
@@ -3056,7 +3066,7 @@ async def yt_test(url: str = Query(""), pot: int = Query(0),
                             status_code=400)
     started = time.time()
     payload = {"ok": False, "rev": APP_REV, "url": url,
-               "pot_mode": _pot_mode() or None,
+               "pot_mode": _pot_mode() or None, "pot_note": _yt_pot_note,
                "js_runtime": _js_runtime().get("version")}
     if src == "proxylist":
         def _list():
