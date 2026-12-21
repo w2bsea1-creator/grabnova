@@ -1527,7 +1527,7 @@ def _relay_failure(exc: Exception, body_text: Optional[str] = None) -> str:
 _RELAY_WINDOW = 1024 * 1024
 _RELAY_WINDOW_STEPS = (1024 * 1024, 512 * 1024, 256 * 1024,
                        64 * 1024, 16 * 1024)
-APP_REV = "pot-16"
+APP_REV = "pot-17"
 
 
 _grab_state: dict = {"checked": 0.0, "ready": False}
@@ -1582,58 +1582,60 @@ def _relay_visitor() -> str:
 
 
 def _yt_pot(video_id: str) -> tuple:
-    """Mint a PO token for this video against the Worker's visitor id.
+    """Mint a PO token and return the visitor id that same token belongs to.
 
-    The token is what lifts the ~1 MB per-URL cap and the "sign in to confirm
-    you're not a bot" refusal. Returns (token, visitor_id).
+    The provider refuses `--visitor-data` ("Visitor data is deprecated") and
+    answers a client-supplied content binding by minting its own visitor, and
+    it reports that visitor back as `contentBinding`. So the pair that YouTube
+    will accept is (poToken, contentBinding) from one single run - the Worker
+    visitor from /vd is only a fallback when the provider reports none.
     """
     global _yt_pot_note
     if not video_id or _pot_mode() != "script" or not POT_SCRIPT_MAIN.exists():
         _yt_pot_note = f"skip: mode={_pot_mode() or 'none'}"
         return "", ""
-    vd = _relay_visitor()
     hit = _yt_pot_cache.get(video_id)
-    # A token minted before the visitor id was reachable is still usable, but a
-    # token bound to the Worker's own visitor is what actually clears the bot
-    # check, so re-mint once the id shows up.
-    if hit and hit[0] > time.time() and (hit[2] or not vd):
-        _yt_pot_note = f"cached vd={'yes' if hit[2] else 'no'}"
+    if hit and hit[0] > time.time() and hit[1]:
+        _yt_pot_note = "cached"
         return hit[1], hit[2]
     node = _js_runtime().get("path") or "node"
     env = dict(os.environ)
     env.setdefault("XDG_CACHE_HOME", "/tmp/gn_cache")
-    cmd = [node, "build/generate_once.js", "-c", video_id]
-    if vd:
-        cmd += ["-v", vd]
+    # No -c and no -v: the provider generates the visitor itself and tells us
+    # which one it used, which is the only way the pair stays consistent.
+    cmd = [node, "build/generate_once.js"]
     token = ""
+    visitor = ""
     try:
         proc = subprocess.run(cmd, cwd=str(POT_SCRIPT_HOME), capture_output=True,
                               text=True, timeout=90, env=env)
     except Exception as exc:  # noqa: BLE001
         _yt_pot_note = f"generation failed: {type(exc).__name__}: {str(exc)[:120]}"
         _log(f"pot: generation failed: {type(exc).__name__}: {str(exc)[:120]}")
-        return "", vd
+        return "", _relay_visitor()
     for line in (proc.stdout or "").splitlines():
         line = line.strip()
-        if line.startswith("{"):
-            try:
-                token = (json.loads(line) or {}).get("poToken") or ""
-            except Exception:  # noqa: BLE001
-                token = ""
-        elif len(line) > 80 and " " not in line:
-            token = line
+        if not line.startswith("{"):
+            continue
+        try:
+            blob = json.loads(line) or {}
+        except Exception:  # noqa: BLE001
+            continue
+        token = str(blob.get("poToken") or "")
+        visitor = urllib.parse.unquote(str(blob.get("contentBinding") or ""))
         if token:
             break
     if token:
-        _yt_pot_note = f"minted vd={'yes' if vd else 'no'}"
+        visitor = visitor or _relay_visitor()
+        _yt_pot_note = f"minted visitor={'yes' if visitor else 'no'}"
         if len(_yt_pot_cache) > 60:
             _yt_pot_cache.clear()
-        _yt_pot_cache[video_id] = (time.time() + 1800, token, vd)
-        _log(f"pot: minted for {video_id} (visitor {'yes' if vd else 'no'})")
-    else:
-        _yt_pot_note = f"no token (rc={proc.returncode}): {(proc.stderr or proc.stdout or '')[-160:]}"
-        _log(f"pot: no token in output ({proc.returncode}): {(proc.stdout or '')[-120:]!r}")
-    return token, vd
+        _yt_pot_cache[video_id] = (time.time() + 1800, token, visitor)
+        _log(f"pot: minted for {video_id} (visitor {'yes' if visitor else 'no'})")
+        return token, visitor
+    _yt_pot_note = f"no token (rc={proc.returncode}): {(proc.stderr or proc.stdout or '')[-160:]}"
+    _log(f"pot: no token in output ({proc.returncode}): {(proc.stdout or '')[-120:]!r}")
+    return "", _relay_visitor()
 
 
 _RELAY_LOOSE = False
