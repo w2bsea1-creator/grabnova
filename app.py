@@ -1528,7 +1528,7 @@ def _relay_failure(exc: Exception, body_text: Optional[str] = None) -> str:
 _RELAY_WINDOW = 1024 * 1024
 _RELAY_WINDOW_STEPS = (1024 * 1024, 512 * 1024, 256 * 1024,
                        64 * 1024, 16 * 1024)
-APP_REV = "pot-19"
+APP_REV = "pot-20"
 
 
 _grab_state: dict = {"checked": 0.0, "ready": False}
@@ -1961,6 +1961,29 @@ def _yt_best_mp4(info: dict, audio: Optional[dict], cap_mb: int = 150) -> Option
     return pool[0] if pool else None
 
 
+def _yt_total(pick: dict, audio: Optional[dict]) -> int:
+    """What the file will weigh: a video-only rung gets muxed with the audio."""
+    size = int(pick.get("filesize") or 0)
+    if pick.get("has_audio") or not pick.get("height"):
+        return size
+    return size + int((audio or {}).get("filesize") or 0)
+
+
+def _yt_best_rung(info: dict, audio: Optional[dict] = None) -> Optional[dict]:
+    """The one rung "best" means, so the label, the size and the download agree.
+
+    "best" used to be re-decided at download time, so the page advertised a 23 MB
+    1920p rung and the ladder handed back a 2 MB 1080p one.
+    """
+    audio = audio if audio is not None else _relay_pick(info, "audio")
+    muxable = _yt_best_mp4(info, audio)
+    progressive = _relay_pick(info, "progressive")
+    if progressive and (not muxable
+                        or (progressive.get("height") or 0) > (muxable.get("height") or 0)):
+        return progressive
+    return muxable or progressive
+
+
 def _yt_options(info: dict) -> list:
     """What the page shows: the way savefrom does it - MP4 rungs + one audio."""
     formats = info.get("options") or []
@@ -1984,15 +2007,16 @@ def _yt_options(info: dict) -> list:
     def _tag(ext: Optional[str]) -> str:
         return "MP4" if (ext or "mp4") == "mp4" else "MKV"
 
+    audio_pick = _relay_pick(info, "audio")
     options = []
     if by_height:
         top = max(by_height)
-        best = _yt_best_mp4(info, _relay_pick(info, "audio")) or by_height[top]
+        best = _yt_best_rung(info, audio_pick) or by_height[top]
         best_tag = _tag(best.get("ext"))
         options.append({
             "quality": f"{best_tag} Best · {best.get('height') or top}p"
                        + (" (with sound)" if best.get("has_audio") else ""),
-            "size": _size_str((best.get("filesize") or 0)),  # grown at mux time
+            "size": _size_str(_yt_total(best, audio_pick)),
             "format_id": "best",
             "is_audio": False,
         })
@@ -2006,13 +2030,13 @@ def _yt_options(info: dict) -> list:
             seen_labels.add(label)
             options.append({
                 "quality": label,
-                "size": _size_str(f.get("filesize")),
+                "size": _size_str(_yt_total(f, audio_pick)),
                 "format_id": f.get("format_id"),
                 "is_audio": False,
             })
 
-    audio = _relay_pick(info, "audio")
-    if audio:
+    if audio_pick:
+        audio = audio_pick
         ext = "mp3" if (audio.get("ext") == "mp3") else "m4a"
         options.append({
             "quality": f"{ext.upper()} Audio · best",
@@ -2181,7 +2205,11 @@ def _yt_fallbacks(info: dict, audio: Optional[dict]) -> list:
     if prog:
         out.append(prog)
     videos = [f for f in formats if f.get("height") and not f.get("has_audio")]
-    for cand in sorted(videos, key=lambda f: (f.get("filesize") or 10 ** 12)):
+    # Walk down the quality ladder: a substitute must be the nearest lower rung,
+    # never the smallest file on offer (that is how a 23 MB pick arrived as 2.3 MB).
+    videos.sort(key=lambda f: (0 if (f.get("ext") == "mp4") else 1,
+                               -(f.get("height") or 0)))
+    for cand in videos:
         if _relay_fits(cand, audio):
             out.append(cand)
     seen, unique = set(), []
@@ -2254,8 +2282,9 @@ async def _yt_download(url: str, format_id: str, is_audio: bool, title: str, req
     """
     loop = asyncio.get_event_loop()
     want = str(format_id or "best")
-    # "best" may be bent to whatever works; a rung the user picked may not.
-    explicit = want not in ("", "best", "None")
+    # Every rung is protected now: "best" resolves to one concrete format, so a
+    # smaller substitute is a decision to report, not a detail to hide.
+    explicit = want not in ("", "None")
     started = time.time()
     errors: list = []
     unavailable = False
@@ -2299,7 +2328,7 @@ async def _yt_download(url: str, format_id: str, is_audio: bool, title: str, req
         if want not in ("", "best", "None"):
             chosen = next((f for f in formats if f.get("format_id") == want), None)
         if chosen is None:
-            chosen = _relay_pick(info, "progressive") or _yt_best_mp4(info, audio)
+            chosen = _yt_best_rung(info, audio)
         if chosen is None:
             return JSONResponse({"success": False, "error": "No downloadable format found."},
                                 status_code=502)
@@ -2314,7 +2343,9 @@ async def _yt_download(url: str, format_id: str, is_audio: bool, title: str, req
             serve_title = title
             if pick.get("format_id") != chosen.get("format_id"):
                 rung = pick.get("height") or 0
-                serve_title = f"{title} [{rung}p]" if rung else title
+                # Say it in the name: a hyphen survives the ASCII scrub, and the
+                # file itself then tells the user which rung they really got.
+                serve_title = f"{title} - {rung}p" if rung else title
             if kind == "pipe":
                 first, gen = await _relay_prime(pick, _refresh, url)
                 if first is None:
@@ -3075,7 +3106,7 @@ async def yt_test(url: str = Query(""), pot: int = Query(0),
                   fmt: str = Query(""), audio: int = Query(0),
                   full: int = Query(0), pick: int = Query(0),
                   rg: str = Query(""), rng: str = Query(""),
-                  norange: int = Query(0)):
+                  cf: str = Query(""), norange: int = Query(0)):
     """Public, read-only smoke test: does this deployment still hit the bot check?
 
     Example: /api/yt-test?url=https://www.youtube.com/shorts/UfmcxX3R9Q0
@@ -3182,6 +3213,28 @@ async def yt_test(url: str = Query(""), pot: int = Query(0),
             finally:
                 pass
         payload["relaystream"] = await asyncio.get_event_loop().run_in_executor(None, _rs)
+        payload["elapsed"] = round(time.time() - started, 2)
+        return payload
+    if src == "fmt":
+        # Compact view of what the app believes about each rung: the dropdown and
+        # the download both read this, so a mismatch here is the whole bug.
+        got = await asyncio.get_event_loop().run_in_executor(None, _yt_info, url)
+        if not got:
+            return {"ok": False, "rev": APP_REV, "error": "info failed"}
+        audio_pick = _relay_pick(got, "audio")
+        rows = []
+        for f in (got.get("options") or []):
+            rows.append({"q": f.get("quality"), "h": f.get("height"),
+                         "ext": f.get("ext"), "mb": round((f.get("filesize") or 0) / 1048576, 2),
+                         "total_mb": round(_yt_total(f, audio_pick) / 1048576, 2),
+                         "audio": bool(f.get("has_audio"))})
+        best = _yt_best_rung(got, audio_pick) or {}
+        payload["info"] = {"client": got.get("_client"), "duration": got.get("duration"),
+                           "audio_pick": (audio_pick or {}).get("quality"),
+                           "best": {"q": best.get("quality"), "h": best.get("height"),
+                                    "mb": round(_yt_total(best, audio_pick) / 1048576, 2)},
+                           "rungs": rows}
+        payload["ok"] = True
         payload["elapsed"] = round(time.time() - started, 2)
         return payload
     if src == "grab":
