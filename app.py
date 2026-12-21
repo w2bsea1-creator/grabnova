@@ -232,9 +232,17 @@ async def _require_user(request: Request):
 
 
 # ---------------- local profiles (Supabase REST, optional) ----------------
+_profiles_down = {"value": False}
+
+
 def _profiles_ready() -> bool:
-    """Profiles are only writable with the service key; otherwise stay in-cookie."""
-    return bool(SUPABASE_SERVICE_KEY)
+    """Profiles are only writable with the service key; otherwise stay in-cookie.
+
+    A profile row can also be refused (for example when the table carries a
+    foreign key to Supabase's own auth users, which social sign-in no longer
+    creates). One refusal is enough to stop asking and keep the cookie profile.
+    """
+    return bool(SUPABASE_SERVICE_KEY) and not _profiles_down["value"]
 
 
 def _profile_get(uid: str):
@@ -291,7 +299,13 @@ def _ensure_profile(uid: str, handle: str, display: str) -> Optional[dict]:
     name = _clean_handle(handle) or _clean_handle(display) or ""
     if not name or not _username_available(name):
         name = "user_" + re.sub(r"[^a-z0-9]", "", str(uid))[:10]
-    sb_request("POST", "/rest/v1/profiles", {"id": uid, "username": name}, service=True)
+    status, body = sb_request("POST", "/rest/v1/profiles",
+                              {"id": uid, "username": name}, service=True)
+    if status not in (200, 201, 409):
+        _profiles_down["value"] = True
+        _log(f"profiles: insert refused ({status}) - keeping profiles in the cookie: "
+             f"{str(body)[:120]}")
+        return None
     return _profile_get(uid)
 
 
@@ -626,6 +640,7 @@ async def auth_providers(request: Request):
                 "id": pid,
                 "label": OAUTH_PROVIDERS[pid]["label"],
                 "hint": OAUTH_PROVIDERS[pid]["hint"],
+                "env": [OAUTH_PROVIDERS[pid]["client"], OAUTH_PROVIDERS[pid]["secret"]],
                 "configured": _provider_ready(pid),
                 "start": f"/auth/{pid}",
                 "callback": f"{base}/auth/{pid}/callback",

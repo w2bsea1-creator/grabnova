@@ -74,7 +74,9 @@
           if (!p.configured) {
             btn.classList.add("is-off");
             btn.setAttribute("aria-disabled", "true");
-            missing.push(p.label);
+            const keys = (p.env || []).join(", ");
+            btn.title = keys ? `Add ${keys} to switch this on` : "";
+            missing.push(keys ? `${p.label} (${keys})` : p.label);
           } else {
             btn.classList.remove("is-off");
             btn.removeAttribute("aria-disabled");
