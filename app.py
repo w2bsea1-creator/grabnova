@@ -1527,7 +1527,7 @@ def _relay_failure(exc: Exception, body_text: Optional[str] = None) -> str:
 _RELAY_WINDOW = 1024 * 1024
 _RELAY_WINDOW_STEPS = (1024 * 1024, 512 * 1024, 256 * 1024,
                        64 * 1024, 16 * 1024)
-APP_REV = "pot-12"
+APP_REV = "pot-13"
 
 
 _grab_state: dict = {"checked": 0.0, "ready": False}
@@ -1564,10 +1564,9 @@ def _relay_visitor() -> str:
         return _yt_vd_cache["vd"]
     for attempt in range(2):
         try:
-            # the query string keeps a stale edge cache out of the way
-            with urllib.request.urlopen(
-                    f"{GN_RELAY}/vd?t={int(time.time())}{attempt}", timeout=12) as resp:
-                blob = json.loads(resp.read(65536) or b"{}") or {}
+            # _http_json carries a browser user agent: Cloudflare answers 403 to
+            # the default "Python-urllib" one, which silently cost us every token.
+            blob = _http_json(f"{GN_RELAY}/vd?t={int(time.time())}{attempt}", timeout=12) or {}
             vd = str(blob.get("visitor") or "")
         except Exception as exc:  # noqa: BLE001
             _log(f"vd: {type(exc).__name__}: {str(exc)[:120]}")
