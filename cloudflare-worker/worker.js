@@ -57,7 +57,7 @@ const CLIENTS = [
   },
 ];
 
-const VERSION = "11";
+const VERSION = "12";
 
 const CORS = {
   "access-control-allow-origin": "*",
@@ -182,10 +182,34 @@ function withPot(url, pot) {
   }
 }
 
+/**
+ * Which audio track is the original one?
+ *
+ * YouTube marks the track that matches the requester's language as
+ * `audioIsDefault`, so on a Hindi video an English dub looks like the default
+ * just because we send hl=en. The original track is the one whose displayName
+ * says so ("Hindi original") - the same signal yt-dlp uses. Audio-description
+ * tracks ("English descriptive") are the worst choice of all.
+ */
+function audioScore(f) {
+  const track = f.audioTrack || {};
+  const name = (track.displayName || "").toLowerCase();
+  if (name.includes("descriptive")) return -2;
+  if (name.includes("original")) return 3;
+  if (track.audioIsDefault) return 1;
+  return 0;
+}
+
+function pickAudio(rungs) {
+  return rungs.slice().sort((a, b) =>
+    audioScore(b) - audioScore(a)
+    || (Number(b.bitrate) || 0) - (Number(a.bitrate) || 0))[0] || null;
+}
+
 function label(f) {
   const size = f.contentLength ? `${(Number(f.contentLength) / 1048576).toFixed(1)} MB` : "";
   const track = f.audioTrack || {};
-  const lang = track.audioIsDefault ? "" : (track.displayName || "");
+  const lang = track.displayName || "";
   return [f.qualityLabel || (f.audioQuality ? "audio" : f.quality || ""),
     f.mimeType?.split(";")[0]?.split("/")[1], lang, size].filter(Boolean).join(" · ");
 }
@@ -221,11 +245,9 @@ function collect(sd, clientName) {
   const audioRungs = (sd.adaptiveFormats || [])
     .filter((f) => f.mimeType?.startsWith("audio/"))
     .filter((f) => f.mimeType?.includes("mp4") || f.mimeType?.includes("mpeg"))
-    .sort((a, b) => {
-      const da = (a.audioTrack && a.audioTrack.audioIsDefault) ? 0 : 1;
-      const db = (b.audioTrack && b.audioTrack.audioIsDefault) ? 0 : 1;
-      return da - db || (Number(b.bitrate) || 0) - (Number(a.bitrate) || 0);
-    })
+    .filter((f) => audioScore(f) > -2)
+    .sort((a, b) => audioScore(b) - audioScore(a)
+      || (Number(b.bitrate) || 0) - (Number(a.bitrate) || 0))
     .slice(0, 2);
   audioRungs.forEach((f) => push(f, true));
   const seen = new Set();
@@ -380,11 +402,11 @@ async function grab(request) {
           // equivalent (same kind, nearest height) instead of giving up.
           const kind = wantKind; // "audio" | "video"
           const pool = raw.filter((f) => (f.mimeType || "").startsWith(kind + "/"));
-          pick = pool.sort((a, b) => {
+          pick = kind === "audio" ? pickAudio(pool) : (pool.sort((a, b) => {
             const da = Math.abs((a.height || 0) - wantHeight);
             const db = Math.abs((b.height || 0) - wantHeight);
             return da - db || (Number(b.contentLength) || 0) - (Number(a.contentLength) || 0);
-          })[0] || null;
+          })[0] || null);
           // A 360p stream is not a substitute for the 1080p the page promised, so
           // a rung that is far off the requested height loses to the next client.
           if (kind === "video" && wantHeight && pick
@@ -398,12 +420,7 @@ async function grab(request) {
         }
       } else if (wantKind === "audio") {
         const audioOnly = raw.filter((f) => (f.mimeType || "").startsWith("audio/"));
-        audioOnly.sort((a, b) => {
-          const da = (a.audioTrack && a.audioTrack.audioIsDefault) ? 0 : 1;
-          const db = (b.audioTrack && b.audioTrack.audioIsDefault) ? 0 : 1;
-          return da - db || (Number(b.bitrate) || 0) - (Number(a.bitrate) || 0);
-        });
-        pick = audioOnly[0] || null;
+        pick = pickAudio(audioOnly);
         if (!pick) {
           attempts.push({ client: client.name, error: "no audio stream" });
           continue;
