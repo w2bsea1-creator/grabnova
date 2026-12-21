@@ -4,6 +4,7 @@ import re
 import json
 import shutil
 import tempfile
+import threading
 import traceback
 import asyncio
 import socket
@@ -1528,7 +1529,7 @@ def _relay_failure(exc: Exception, body_text: Optional[str] = None) -> str:
 _RELAY_WINDOW = 1024 * 1024
 _RELAY_WINDOW_STEPS = (1024 * 1024, 512 * 1024, 256 * 1024,
                        64 * 1024, 16 * 1024)
-APP_REV = "pot-20"
+APP_REV = "pot-21"
 
 
 _grab_state: dict = {"checked": 0.0, "ready": False}
@@ -1640,6 +1641,7 @@ def _yt_pot(video_id: str) -> tuple:
 
 
 _relay_served: dict = {}
+_YT_JOB: dict = {"state": "idle"}
 _RELAY_LOOSE = False
 
 
@@ -3213,6 +3215,56 @@ async def yt_test(url: str = Query(""), pot: int = Query(0),
             finally:
                 pass
         payload["relaystream"] = await asyncio.get_event_loop().run_in_executor(None, _rs)
+        payload["elapsed"] = round(time.time() - started, 2)
+        return payload
+    if src in ("muxstart", "muxpoll"):
+        # A whole 24 MB mux takes longer than a smoke-test URL may stay open, so
+        # the download runs in the background and the next poll reports its size.
+        # That is the only way to prove "advertised 23.8 MB" really arrives.
+        if src == "muxpoll" or _YT_JOB.get("state") == "running":
+            payload["job"] = dict(_YT_JOB)
+            payload["ok"] = _YT_JOB.get("state") == "done"
+            payload["elapsed"] = round(time.time() - started, 2)
+            return payload
+        _YT_JOB.clear()
+        _YT_JOB.update({"state": "running", "started": time.time(), "fmt": fmt or "best"})
+
+        def _job() -> None:
+            loop = asyncio.new_event_loop()
+            try:
+                class _R:
+                    headers: dict = {}
+
+                async def _go():
+                    return await _yt_download(url, fmt or "best", bool(audio),
+                                              "probe video", _R())
+
+                resp = loop.run_until_complete(_go())
+                if isinstance(resp, JSONResponse):
+                    _YT_JOB.update({"state": "error",
+                                    "body": resp.body.decode("utf-8", "replace")[:300]})
+                else:
+                    got = Path(str(getattr(resp, "path", "")))
+                    _YT_JOB.update({
+                        "state": "done",
+                        "name": resp.headers.get("content-disposition"),
+                        "bytes": got.stat().st_size if got.exists() else 0,
+                        "mb": round((got.stat().st_size / 1048576), 2) if got.exists() else 0,
+                        "served": dict(_relay_served),
+                    })
+            except Exception as exc:  # noqa: BLE001
+                _YT_JOB.update({"state": "crash",
+                                "error": f"{type(exc).__name__}: {str(exc)[:300]}"})
+            finally:
+                try:
+                    loop.close()
+                except Exception:  # noqa: BLE001
+                    pass
+                _YT_JOB["seconds"] = round(time.time() - _YT_JOB.get("started", time.time()), 1)
+
+        threading.Thread(target=_job, daemon=True).start()
+        payload["job"] = dict(_YT_JOB)
+        payload["ok"] = True
         payload["elapsed"] = round(time.time() - started, 2)
         return payload
     if src == "fmt":
