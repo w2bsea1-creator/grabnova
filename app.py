@@ -213,6 +213,15 @@ async def _get_session_user(request: Request):
     return _session_user(ident), None
 
 
+def _signin_enabled() -> bool:
+    """True once at least one provider has its keys.
+
+    Until then the site must stay usable: requiring a login that cannot happen
+    would leave every visitor stuck on a page with no working button.
+    """
+    return any(_provider_ready(pid) for pid in PROVIDER_ORDER)
+
+
 def _auth_json_error():
     return JSONResponse({"error": "auth_required", "message": "Please log in to continue."},
                         status_code=401)
@@ -623,7 +632,8 @@ async def auth_providers(request: Request):
             }
             for pid in PROVIDER_ORDER
         ],
-        "any_configured": any(_provider_ready(p) for p in PROVIDER_ORDER),
+        "any_configured": _signin_enabled(),
+        "signin_required": _signin_enabled(),
     }
 
 
@@ -2897,7 +2907,7 @@ async def index():
 @app.post("/api/extract")
 async def extract_api(request: Request, payload: ExtractReq):
     user, _tokens = await _get_session_user(request)
-    if not user:
+    if not user and _signin_enabled():
         return _auth_json_error()
     url = (payload.url or "").strip()
     if not url:
@@ -3013,7 +3023,7 @@ async def download_video(
     title: Optional[str] = Query("video", description="Video title for download"),
 ):
     user, _tokens = await _get_session_user(request)
-    if not user:
+    if not user and _signin_enabled():
         # Browser navigation (anchor click) -> redirect to login
         return RedirectResponse(url="/login?next=/", status_code=302)
     safe_title = sanitize_filename(title or "video")

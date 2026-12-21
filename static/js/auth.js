@@ -82,9 +82,14 @@
         });
         const hint = $("provider_setup_hint");
         const missingList = $("provider_missing_list");
-        if (missing.length && hint) {
+        if (hint && missing.length) {
           hint.style.display = "block";
           if (missingList) missingList.textContent = missing.join(", ");
+          if (!d.any_configured) {
+            hint.innerHTML = "Sign-in is not switched on yet, so <b>downloads stay open to everyone</b>. " +
+              "Add the provider keys to switch it on — the steps are in <code>OAUTH_SETUP.md</code>.";
+            hint.style.display = "block";
+          }
         } else if (hint) {
           hint.style.display = "none";
         }
