@@ -82,11 +82,10 @@ grabnova/
 ├── setup.sh               # Installs Python deps + aria2c + ffmpeg if missing
 ├── run.sh                 # Starts the server
 ├── vercel.json            # Vercel function config (300s, includes templates/static/bin)
-├── fetch_bins.sh          # Vercel build step: patches source, installs deps, fetches bin/
-├── patch_fix.py           # Applies the tracked source fixes (idempotent)
-├── patch_a.b64/patch_b.b64# Payload used by patch_fix.py
+├── fetch_bins.sh          # Vercel build step: installs deps, fetches bin/
+├── OAUTH_SETUP.md         # How to switch on Google/Instagram/TikTok/X/Facebook/Reddit sign-in
 ├── YOUTUBE_FIX_GUIDE.txt  # Notes on the YouTube bot-check / cookie workaround
-├── templates/             # index, login, signup, verify, setup, profile, callback
+├── templates/             # index, login, profile
 └── static/
     ├── css/style.css
     ├── js/main.js, auth.js
@@ -96,8 +95,8 @@ grabnova/
 ## Deploy (Vercel)
 1. Import the repo in Vercel (framework preset: **FastAPI** / **Other**).
 2. The build command is already committed in `vercel.json`
-   (`bash fetch_bins.sh`) — it installs dependencies, applies the source patches
-   and downloads the `aria2c` / `quickjs` binaries into `bin/`. A project-level
+   (`bash fetch_bins.sh`) — it installs dependencies and downloads the
+   `aria2c` / `quickjs` binaries into `bin/`. A project-level
    build command in the Vercel dashboard, if set, overrides `vercel.json`.
 3. Add `SUPABASE_URL`, `SUPABASE_ANON_KEY`, `SUPABASE_SERVICE_KEY` (and optionally
    `GN_YT_COOKIES`) as environment variables, then redeploy.
@@ -105,8 +104,12 @@ grabnova/
 After a successful build `GET /api/health` should report
 `"aria2c_available": true` and `"mode": "yt-dlp + aria2c"`.
 
-The `*_patch.py` files at the repo root are one-off generators that were used to build
-the current `app.py` / templates; they are kept for reference and are not imported at runtime.
+## Sign-in
+GrabNova has **no email/password login**: visitors sign in with a Google,
+Instagram, TikTok, X, Facebook or Reddit account they already own, and the local
+profile is created silently on the first sign-in. Provider keys live in
+environment variables — see `OAUTH_SETUP.md` for the exact redirect URIs, and
+`GET /api/health → auth.providers` to check which ones are live.
 
 ## Run locally
 ```bash
