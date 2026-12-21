@@ -45,7 +45,7 @@ except Exception:
     pass
 
 import yt_dlp
-from fastapi import FastAPI, Query, HTTPException, Form, Request, BackgroundTasks
+from fastapi import FastAPI, Query, HTTPException, Form, Request
 from fastapi.responses import HTMLResponse, StreamingResponse, JSONResponse, FileResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
@@ -400,7 +400,7 @@ def _authorize_url(pid: str, request: Request, state: str, verifier: str) -> str
     raise RuntimeError(f"unknown provider {pid}")
 
 
-def _http_json(url: str, data: Optional[dict] = None, headers: Optional[dict] = None) -> dict:
+def _oauth_json(url: str, data: Optional[dict] = None, headers: Optional[dict] = None) -> dict:
     body = urllib.parse.urlencode(data).encode("utf-8") if data is not None else None
     req = urllib.request.Request(url, data=body, method="POST" if body else "GET")
     req.add_header("Accept", "application/json")
@@ -430,20 +430,20 @@ def _oauth_identity(pid: str, request: Request, code: str, verifier: str) -> dic
     cid, sec = _provider_creds(pid)
     ruri = _redirect_uri(request, pid)
     if pid == "google":
-        tok = _http_json("https://oauth2.googleapis.com/token", {
+        tok = _oauth_json("https://oauth2.googleapis.com/token", {
             "grant_type": "authorization_code", "code": code, "client_id": cid,
             "client_secret": sec, "redirect_uri": ruri,
         })
-        info = _http_json("https://openidconnect.googleapis.com/v1/userinfo",
+        info = _oauth_json("https://openidconnect.googleapis.com/v1/userinfo",
                           headers={"Authorization": "Bearer " + str(tok.get("access_token") or "")})
         return {"sub": info.get("sub"), "name": info.get("name"),
                 "handle": (info.get("email") or "").split("@")[0],
                 "email": info.get("email"), "avatar": info.get("picture")}
     if pid == "facebook":
-        tok = _http_json("https://graph.facebook.com/v19.0/oauth/access_token?" + urllib.parse.urlencode({
+        tok = _oauth_json("https://graph.facebook.com/v19.0/oauth/access_token?" + urllib.parse.urlencode({
             "client_id": cid, "client_secret": sec, "redirect_uri": ruri, "code": code,
         }))
-        info = _http_json("https://graph.facebook.com/v19.0/me?" + urllib.parse.urlencode({
+        info = _oauth_json("https://graph.facebook.com/v19.0/me?" + urllib.parse.urlencode({
             "fields": "id,name,email,picture.type(large)",
             "access_token": str(tok.get("access_token") or ""),
         }))
@@ -451,24 +451,24 @@ def _oauth_identity(pid: str, request: Request, code: str, verifier: str) -> dic
         return {"sub": info.get("id"), "name": info.get("name"), "handle": info.get("name"),
                 "email": info.get("email"), "avatar": pic}
     if pid == "instagram":
-        tok = _http_json("https://api.instagram.com/oauth/access_token", {
+        tok = _oauth_json("https://api.instagram.com/oauth/access_token", {
             "client_id": cid, "client_secret": sec, "grant_type": "authorization_code",
             "redirect_uri": ruri, "code": code,
         })
         if isinstance(tok, list):
             tok = tok[0] if tok else {}
-        info = _http_json("https://graph.instagram.com/me?" + urllib.parse.urlencode({
+        info = _oauth_json("https://graph.instagram.com/me?" + urllib.parse.urlencode({
             "fields": "id,username,account_type",
             "access_token": str(tok.get("access_token") or ""),
         }))
         return {"sub": info.get("id") or tok.get("user_id"), "name": info.get("username"),
                 "handle": info.get("username"), "email": None, "avatar": None}
     if pid == "tiktok":
-        tok = _http_json("https://open.tiktokapis.com/v2/oauth/token/", {
+        tok = _oauth_json("https://open.tiktokapis.com/v2/oauth/token/", {
             "client_key": cid, "client_secret": sec, "code": code,
             "grant_type": "authorization_code", "redirect_uri": ruri,
         })
-        info = _http_json(
+        info = _oauth_json(
             "https://open.tiktokapis.com/v2/user/info/?"
             + urllib.parse.urlencode({"fields": "open_id,union_id,display_name,username,avatar_url"}),
             headers={"Authorization": "Bearer " + str(tok.get("access_token") or "")})
@@ -478,11 +478,11 @@ def _oauth_identity(pid: str, request: Request, code: str, verifier: str) -> dic
                 "handle": who.get("username") or who.get("display_name"),
                 "email": None, "avatar": who.get("avatar_url")}
     if pid == "x":
-        tok = _http_json("https://api.twitter.com/2/oauth2/token", {
+        tok = _oauth_json("https://api.twitter.com/2/oauth2/token", {
             "grant_type": "authorization_code", "code": code, "redirect_uri": ruri,
             "code_verifier": verifier, "client_id": cid,
         }, {"Authorization": _basic(cid, sec)})
-        info = _http_json(
+        info = _oauth_json(
             "https://api.twitter.com/2/users/me?"
             + urllib.parse.urlencode({"user.fields": "profile_image_url,name,username"}),
             headers={"Authorization": "Bearer " + str(tok.get("access_token") or "")})
@@ -490,10 +490,10 @@ def _oauth_identity(pid: str, request: Request, code: str, verifier: str) -> dic
         return {"sub": who.get("id"), "name": who.get("name"), "handle": who.get("username"),
                 "email": None, "avatar": who.get("profile_image_url")}
     if pid == "reddit":
-        tok = _http_json("https://www.reddit.com/api/v1/access_token", {
+        tok = _oauth_json("https://www.reddit.com/api/v1/access_token", {
             "grant_type": "authorization_code", "code": code, "redirect_uri": ruri,
         }, {"Authorization": _basic(cid, sec)})
-        info = _http_json("https://oauth.reddit.com/api/v1/me", headers={
+        info = _oauth_json("https://oauth.reddit.com/api/v1/me", headers={
             "Authorization": "Bearer " + str(tok.get("access_token") or ""),
             "User-Agent": OAUTH_UA,
         })
@@ -3234,7 +3234,8 @@ async def yt_test(url: str = Query(""), pot: int = Query(0),
                   fmt: str = Query(""), audio: int = Query(0),
                   full: int = Query(0), pick: int = Query(0),
                   rg: str = Query(""), rng: str = Query(""),
-                  cf: str = Query(""), norange: int = Query(0)):
+                  cf: str = Query(""), norange: int = Query(0),
+                  pa: str = Query(""), vd: str = Query("")):
     """Public, read-only smoke test: does this deployment still hit the bot check?
 
     Example: /api/yt-test?url=https://www.youtube.com/shorts/UfmcxX3R9Q0
@@ -3860,7 +3861,7 @@ if __name__ == "__main__":
     host = os.environ.get("HOST", "0.0.0.0")
     print("=" * 60)
     print("  GrabNova - Video Downloader")
-    print(f"  Engine: yt-dlp + aria2c")
+    print("  Engine: yt-dlp + aria2c")
     print(f"  yt-dlp: {get_ytdlp_version()}")
     print(f"  aria2c: {get_aria2c_version() or 'NOT FOUND'}")
     print(f"  Supported extractors: {get_supported_sites_count()}")
