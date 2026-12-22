@@ -83,7 +83,7 @@ grabnova/
 ├── run.sh                 # Starts the server
 ├── vercel.json            # Vercel function config (300s, includes templates/static/bin)
 ├── fetch_bins.sh          # Vercel build step: installs deps, fetches bin/
-├── OAUTH_SETUP.md         # How to switch on Google/Instagram/TikTok/X/Facebook sign-in
+├── OAUTH_SETUP.md         # How to switch on Google sign-in (+ how to add more)
 ├── YOUTUBE_FIX_GUIDE.txt  # Notes on the YouTube bot-check / cookie workaround
 ├── templates/             # index, login, profile
 └── static/
@@ -105,11 +105,12 @@ After a successful build `GET /api/health` should report
 `"aria2c_available": true` and `"mode": "yt-dlp + aria2c"`.
 
 ## Sign-in
-GrabNova has **no email/password login**: visitors sign in with a Google,
-Instagram, TikTok, X or Facebook account they already own, and the local
-profile is created silently on the first sign-in. Provider keys live in
-environment variables — see `OAUTH_SETUP.md` for the exact redirect URIs, and
-`GET /api/health → auth.providers` to check which ones are live.
+GrabNova has **no email/password login**: visitors sign in with the Google
+account they already own, and the local profile is created silently on the first
+sign-in. The keys live in `GOOGLE_CLIENT_ID` / `GOOGLE_CLIENT_SECRET` — see
+`OAUTH_SETUP.md` for the redirect URI and `GET /api/health → auth.providers` to
+check that it is live. Set `GN_ALLOW_GUESTS=1` to keep downloads open without
+signing in.
 
 ## Run locally
 ```bash
