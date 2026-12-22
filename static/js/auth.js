@@ -1,4 +1,4 @@
-/* GrabNova accounts — OAuth only (Google, Instagram, TikTok, X, Facebook).
+/* GrabNova accounts — OAuth only (Google).
    No password, OTP or sign-up form exists any more; every account is the one
    the visitor already owns on the provider. */
 (() => {

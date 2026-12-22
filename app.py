@@ -107,9 +107,8 @@ def sb_request(method: str, path: str, payload=None, token: Optional[str] = None
 # ============================================================
 #  ACCOUNTS & SIGN-IN  (OAuth only - no email/password, no OTP)
 #
-#  The page never creates a "new account": whoever signs in with the Google,
-#  Instagram, TikTok, X or Facebook account they already have simply
-#  arrives as themselves. The first sign-in quietly creates the local profile
+#  The page never creates a "new account": whoever signs in with the Google
+#  account they already have simply arrives as themselves. The first sign-in quietly creates the local profile
 #  row keyed by a stable id derived from (provider, provider user id), so the
 #  same social account always lands on the same profile.
 # ============================================================
@@ -329,28 +328,8 @@ OAUTH_PROVIDERS: dict = {
         "client": "GOOGLE_CLIENT_ID", "secret": "GOOGLE_CLIENT_SECRET",
         "scope": "openid email profile", "pkce": False,
     },
-    "instagram": {
-        "label": "Instagram", "hint": "Instagram login",
-        "client": "INSTAGRAM_CLIENT_ID", "secret": "INSTAGRAM_CLIENT_SECRET",
-        "scope": os.environ.get("INSTAGRAM_SCOPE", "instagram_business_basic"), "pkce": False,
-    },
-    "tiktok": {
-        "label": "TikTok", "hint": "TikTok login",
-        "client": "TIKTOK_CLIENT_KEY", "secret": "TIKTOK_CLIENT_SECRET",
-        "scope": "user.info.basic", "pkce": False,
-    },
-    "x": {
-        "label": "X", "hint": "formerly Twitter",
-        "client": "TWITTER_CLIENT_ID", "secret": "TWITTER_CLIENT_SECRET",
-        "scope": "users.read tweet.read", "pkce": True,
-    },
-    "facebook": {
-        "label": "Facebook", "hint": "Facebook login",
-        "client": "FACEBOOK_CLIENT_ID", "secret": "FACEBOOK_CLIENT_SECRET",
-        "scope": "email public_profile", "pkce": False,
-    },
 }
-PROVIDER_ORDER = ["google", "instagram", "tiktok", "x", "facebook"]
+PROVIDER_ORDER = ["google"]
 
 
 def _provider_creds(pid: str) -> tuple:
@@ -388,28 +367,6 @@ def _authorize_url(pid: str, request: Request, state: str, verifier: str) -> str
             "scope": spec["scope"], "state": state, "prompt": "select_account",
             "access_type": "online", "include_granted_scopes": "true",
         })
-    if pid == "facebook":
-        return "https://www.facebook.com/v19.0/dialog/oauth?" + q({
-            "client_id": cid, "redirect_uri": ruri, "response_type": "code",
-            "scope": spec["scope"], "state": state,
-        })
-    if pid == "instagram":
-        return "https://www.instagram.com/oauth/authorize?" + q({
-            "client_id": cid, "redirect_uri": ruri, "response_type": "code",
-            "scope": spec["scope"], "state": state,
-        })
-    if pid == "tiktok":
-        return "https://www.tiktok.com/v2/auth/authorize/?" + q({
-            "client_key": cid, "scope": spec["scope"], "response_type": "code",
-            "redirect_uri": ruri, "state": state,
-        })
-    if pid == "x":
-        challenge = _b64e(hashlib.sha256(verifier.encode("ascii")).digest())
-        return "https://twitter.com/i/oauth2/authorize?" + q({
-            "response_type": "code", "client_id": cid, "redirect_uri": ruri,
-            "scope": spec["scope"], "state": state,
-            "code_challenge": challenge, "code_challenge_method": "S256",
-        })
     raise RuntimeError(f"unknown provider {pid}")
 
 
@@ -434,9 +391,6 @@ def _oauth_json(url: str, data: Optional[dict] = None, headers: Optional[dict] =
         raise RuntimeError(f"provider returned non-JSON: {raw[:160]}") from exc
 
 
-def _basic(cid: str, sec: str) -> str:
-    return "Basic " + base64.b64encode(f"{cid}:{sec}".encode("utf-8")).decode("ascii")
-
 
 def _oauth_identity(pid: str, request: Request, code: str, verifier: str) -> dict:
     """Trade the code for a token and read back who this really is."""
@@ -452,56 +406,6 @@ def _oauth_identity(pid: str, request: Request, code: str, verifier: str) -> dic
         return {"sub": info.get("sub"), "name": info.get("name"),
                 "handle": (info.get("email") or "").split("@")[0],
                 "email": info.get("email"), "avatar": info.get("picture")}
-    if pid == "facebook":
-        tok = _oauth_json("https://graph.facebook.com/v19.0/oauth/access_token?" + urllib.parse.urlencode({
-            "client_id": cid, "client_secret": sec, "redirect_uri": ruri, "code": code,
-        }))
-        info = _oauth_json("https://graph.facebook.com/v19.0/me?" + urllib.parse.urlencode({
-            "fields": "id,name,email,picture.type(large)",
-            "access_token": str(tok.get("access_token") or ""),
-        }))
-        pic = (((info.get("picture") or {}).get("data")) or {}).get("url")
-        return {"sub": info.get("id"), "name": info.get("name"), "handle": info.get("name"),
-                "email": info.get("email"), "avatar": pic}
-    if pid == "instagram":
-        tok = _oauth_json("https://api.instagram.com/oauth/access_token", {
-            "client_id": cid, "client_secret": sec, "grant_type": "authorization_code",
-            "redirect_uri": ruri, "code": code,
-        })
-        if isinstance(tok, list):
-            tok = tok[0] if tok else {}
-        info = _oauth_json("https://graph.instagram.com/me?" + urllib.parse.urlencode({
-            "fields": "id,username,account_type",
-            "access_token": str(tok.get("access_token") or ""),
-        }))
-        return {"sub": info.get("id") or tok.get("user_id"), "name": info.get("username"),
-                "handle": info.get("username"), "email": None, "avatar": None}
-    if pid == "tiktok":
-        tok = _oauth_json("https://open.tiktokapis.com/v2/oauth/token/", {
-            "client_key": cid, "client_secret": sec, "code": code,
-            "grant_type": "authorization_code", "redirect_uri": ruri,
-        })
-        info = _oauth_json(
-            "https://open.tiktokapis.com/v2/user/info/?"
-            + urllib.parse.urlencode({"fields": "open_id,union_id,display_name,username,avatar_url"}),
-            headers={"Authorization": "Bearer " + str(tok.get("access_token") or "")})
-        who = ((info.get("data") or {}).get("user")) or {}
-        return {"sub": who.get("open_id") or tok.get("open_id"),
-                "name": who.get("display_name"),
-                "handle": who.get("username") or who.get("display_name"),
-                "email": None, "avatar": who.get("avatar_url")}
-    if pid == "x":
-        tok = _oauth_json("https://api.twitter.com/2/oauth2/token", {
-            "grant_type": "authorization_code", "code": code, "redirect_uri": ruri,
-            "code_verifier": verifier, "client_id": cid,
-        }, {"Authorization": _basic(cid, sec)})
-        info = _oauth_json(
-            "https://api.twitter.com/2/users/me?"
-            + urllib.parse.urlencode({"user.fields": "profile_image_url,name,username"}),
-            headers={"Authorization": "Bearer " + str(tok.get("access_token") or "")})
-        who = info.get("data") or {}
-        return {"sub": who.get("id"), "name": who.get("name"), "handle": who.get("username"),
-                "email": None, "avatar": who.get("profile_image_url")}
     raise RuntimeError(f"unknown provider {pid}")
 
 
