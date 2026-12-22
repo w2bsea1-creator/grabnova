@@ -1,0 +1,11 @@
+{
+  "name": "grabnova-relay",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Cookie-free GrabNova relay: the Cloudflare Worker ladder served over node:http",
+  "engines": { "node": ">=18" },
+  "scripts": {
+    "start": "node server.mjs"
+  }
+}
