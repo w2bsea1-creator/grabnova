@@ -4,7 +4,7 @@ The old email + OTP + password login is **deleted**. There is no sign-up form an
 more: a visitor signs in with an account they already own, and GrabNova creates
 the local profile silently on the first visit.
 
-Supported providers: **Google, Instagram, TikTok, X (Twitter), Facebook, Reddit**.
+Supported providers: **Google, Instagram, TikTok, X (Twitter), Facebook**.
 
 Until a provider's keys are set it simply shows as "setup" on `/login`; the other
 providers keep working. Nothing else needs to change in the code.
@@ -20,7 +20,6 @@ providers keep working. Nothing else needs to change in the code.
 | TikTok    | `TIKTOK_CLIENT_KEY`                   | `TIKTOK_CLIENT_SECRET`              |
 | X         | `TWITTER_CLIENT_ID`                    | `TWITTER_CLIENT_SECRET`             |
 | Facebook  | `FACEBOOK_CLIENT_ID`                  | `FACEBOOK_CLIENT_SECRET`            |
-| Reddit    | `REDDIT_CLIENT_ID`                    | `REDDIT_CLIENT_SECRET`              |
 
 Optional:
 
@@ -43,7 +42,6 @@ https://grabnova.vercel.app/auth/instagram/callback
 https://grabnova.vercel.app/auth/tiktok/callback
 https://grabnova.vercel.app/auth/x/callback
 https://grabnova.vercel.app/auth/facebook/callback
-https://grabnova.vercel.app/auth/reddit/callback
 ```
 
 `/api/auth/providers` prints the exact callback URL it expects for every provider,
@@ -82,11 +80,12 @@ Instagram login rides on the Instagram API:
 3. Copy **OAuth 2.0 Client ID** (`TWITTER_CLIENT_ID`) and **Client Secret**.
    (GrabNova uses OAuth 2.0 with PKCE, which is what X requires for this flow.)
 
-### Reddit
-1. https://www.reddit.com/prefs/apps → *create another app* → type **web app**.
-2. redirect uri: `https://grabnova.vercel.app/auth/reddit/callback`.
-3. The string right under the app name is the client id (`REDDIT_CLIENT_ID`), the
-   "secret" field is `REDDIT_CLIENT_SECRET`.
+### Reddit — removed
+Reddit sign-in was dropped (their app portal refused new clients). Reddit **video
+downloads** still work; only the "log in with Reddit" button is gone. To bring it
+back, add the `reddit` entry to `OAUTH_PROVIDERS` + `PROVIDER_ORDER` in `app.py`,
+the two branches in `_authorize_url` / `_oauth_identity`, and the button in
+`templates/login.html`.
 
 ---
 

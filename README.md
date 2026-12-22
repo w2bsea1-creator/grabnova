@@ -83,7 +83,7 @@ grabnova/
 ├── run.sh                 # Starts the server
 ├── vercel.json            # Vercel function config (300s, includes templates/static/bin)
 ├── fetch_bins.sh          # Vercel build step: installs deps, fetches bin/
-├── OAUTH_SETUP.md         # How to switch on Google/Instagram/TikTok/X/Facebook/Reddit sign-in
+├── OAUTH_SETUP.md         # How to switch on Google/Instagram/TikTok/X/Facebook sign-in
 ├── YOUTUBE_FIX_GUIDE.txt  # Notes on the YouTube bot-check / cookie workaround
 ├── templates/             # index, login, profile
 └── static/
@@ -106,7 +106,7 @@ After a successful build `GET /api/health` should report
 
 ## Sign-in
 GrabNova has **no email/password login**: visitors sign in with a Google,
-Instagram, TikTok, X, Facebook or Reddit account they already own, and the local
+Instagram, TikTok, X or Facebook account they already own, and the local
 profile is created silently on the first sign-in. Provider keys live in
 environment variables — see `OAUTH_SETUP.md` for the exact redirect URIs, and
 `GET /api/health → auth.providers` to check which ones are live.

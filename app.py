@@ -108,7 +108,7 @@ def sb_request(method: str, path: str, payload=None, token: Optional[str] = None
 #  ACCOUNTS & SIGN-IN  (OAuth only - no email/password, no OTP)
 #
 #  The page never creates a "new account": whoever signs in with the Google,
-#  Instagram, TikTok, X, Facebook or Reddit account they already have simply
+#  Instagram, TikTok, X or Facebook account they already have simply
 #  arrives as themselves. The first sign-in quietly creates the local profile
 #  row keyed by a stable id derived from (provider, provider user id), so the
 #  same social account always lands on the same profile.
@@ -349,13 +349,8 @@ OAUTH_PROVIDERS: dict = {
         "client": "FACEBOOK_CLIENT_ID", "secret": "FACEBOOK_CLIENT_SECRET",
         "scope": "email public_profile", "pkce": False,
     },
-    "reddit": {
-        "label": "Reddit", "hint": "Reddit login",
-        "client": "REDDIT_CLIENT_ID", "secret": "REDDIT_CLIENT_SECRET",
-        "scope": "identity", "pkce": False,
-    },
 }
-PROVIDER_ORDER = ["google", "instagram", "tiktok", "x", "facebook", "reddit"]
+PROVIDER_ORDER = ["google", "instagram", "tiktok", "x", "facebook"]
 
 
 def _provider_creds(pid: str) -> tuple:
@@ -414,11 +409,6 @@ def _authorize_url(pid: str, request: Request, state: str, verifier: str) -> str
             "response_type": "code", "client_id": cid, "redirect_uri": ruri,
             "scope": spec["scope"], "state": state,
             "code_challenge": challenge, "code_challenge_method": "S256",
-        })
-    if pid == "reddit":
-        return "https://www.reddit.com/api/v1/authorize?" + q({
-            "client_id": cid, "response_type": "code", "state": state,
-            "redirect_uri": ruri, "duration": "permanent", "scope": spec["scope"],
         })
     raise RuntimeError(f"unknown provider {pid}")
 
@@ -512,17 +502,6 @@ def _oauth_identity(pid: str, request: Request, code: str, verifier: str) -> dic
         who = info.get("data") or {}
         return {"sub": who.get("id"), "name": who.get("name"), "handle": who.get("username"),
                 "email": None, "avatar": who.get("profile_image_url")}
-    if pid == "reddit":
-        tok = _oauth_json("https://www.reddit.com/api/v1/access_token", {
-            "grant_type": "authorization_code", "code": code, "redirect_uri": ruri,
-        }, {"Authorization": _basic(cid, sec)})
-        info = _oauth_json("https://oauth.reddit.com/api/v1/me", headers={
-            "Authorization": "Bearer " + str(tok.get("access_token") or ""),
-            "User-Agent": OAUTH_UA,
-        })
-        avatar = (info.get("icon_img") or "").split("?")[0] or None
-        return {"sub": info.get("id"), "name": info.get("name"), "handle": info.get("name"),
-                "email": info.get("email"), "avatar": avatar}
     raise RuntimeError(f"unknown provider {pid}")
 
 
