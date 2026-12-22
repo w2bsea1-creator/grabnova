@@ -60,9 +60,23 @@ uploaded `cookies.txt` dies after a day or two. The stable fix is a **PO-token p
    takes priority over script mode.
 
 Either way `GET /api/health` shows `pot_mode` (`script` / `http` / `null`),
-`pot_script_ready` and the detected `js_runtime` version. Keep `GN_YT_COOKIES` as a
-secondary fallback; with a provider active the client order switches to
-PO-token-capable clients (`web_safari → mweb → tv → web_embedded → android_vr`).
+`pot_script_ready` and the detected `js_runtime` version.
+
+### The relay plays anonymously on purpose
+
+A PO token is minted for **one** client and carries that client's `visitorData`,
+so handing it to the relay's whole client ladder poisons every other client.
+Measured against the live Worker:
+
+| request | result |
+|---------|--------|
+| `/grab itag=315 (2160p60) c=IOS`, no token | **206, 2160p, 0.14 s** |
+| same rung with a WEB token | every client: `LOGIN_REQUIRED — Sign in to confirm you're not a bot` |
+
+So `/grab` is called **without** `pot` first and the token is only the second
+attempt (`_relay_open`), which is what keeps 1440p/2160p working with no cookies
+and no PO-token provider at all. `GET /api/yt-test?src=clients&url=…` prints the
+per-client table (playability + tallest height) for any video.
 
 ## Function size budget
 
