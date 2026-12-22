@@ -1485,6 +1485,22 @@ def _mirror_invidious(base: str, vid: str) -> Optional[dict]:
 GN_RELAY = (os.getenv("GN_RELAY_URL") or "").strip().rstrip("/")
 
 
+def _relay_bases() -> list:
+    """Every relay we are allowed to use, primary first.
+
+    YouTube's bot gate is enforced per egress address and it comes and goes, so
+    a second relay on a different network (GN_RELAY_URL_2) turns "blocked right
+    now" into "try the other one". See relay-node/ for a clean-IP relay that
+    needs no cookies at all.
+    """
+    out = []
+    for key in ("GN_RELAY_URL", "GN_RELAY_URL_2"):
+        base = (os.getenv(key) or "").strip().rstrip("/")
+        if base and base not in out:
+            out.append(base)
+    return out
+
+
 def _relay_enabled() -> bool:
     return bool(GN_RELAY)
 
@@ -1519,10 +1535,12 @@ def _relay_info(url: str) -> Optional[dict]:
     if not _relay_enabled():
         return None
 
+    bases = _relay_bases() or [GN_RELAY]
     data = None
-    for attempt in range(3):
+    for attempt in range(max(3, len(bases))):
+        base = bases[attempt % len(bases)]
         try:
-            data = _http_json(f"{GN_RELAY}/info?u={quote(url, safe='')}", timeout=25)
+            data = _http_json(f"{base}/info?u={quote(url, safe='')}", timeout=25)
         except Exception as exc:  # noqa: BLE001
             _log(f"relay: info attempt {attempt + 1} failed: {type(exc).__name__}: {str(exc)[:100]}")
             data = None
@@ -1729,7 +1747,8 @@ _RELAY_LOOSE = False
 
 def _relay_grab_url(video_url: str, media: str, client: Optional[str] = None,
                     kind: str = "video", height: int = 0,
-                    use_pot: bool = False) -> Optional[str]:
+                    use_pot: bool = False,
+                    base: Optional[str] = None) -> Optional[str]:
     """Turn a pick into a /grab call: the video id plus the rung's itag.
 
     The PO token is **off by default**. Measured on the live relay:
@@ -1756,7 +1775,7 @@ def _relay_grab_url(video_url: str, media: str, client: Optional[str] = None,
         return None
     if not itag:
         return None
-    url = f"{GN_RELAY}/grab?u={quote(vid, safe='')}"
+    url = f"{base or GN_RELAY}/grab?u={quote(vid, safe='')}"
     if not _RELAY_LOOSE:
         url += f"&itag={quote(itag, safe='')}"
     token, visitor = ("", "")
@@ -1790,11 +1809,12 @@ def _relay_open(media: str, client: Optional[str] = None,
     grab_ready = _relay_grab_ready()
     targets = []
     if grab_ready:
-        anon = _relay_grab_url(video_url, media, client, kind, height)
-        if anon:
-            targets.append(anon)
+        for base in (_relay_bases() or [GN_RELAY]):
+            anon = _relay_grab_url(video_url, media, client, kind, height, base=base)
+            if anon:
+                targets.append(anon)
         tokened = _relay_grab_url(video_url, media, client, kind, height, use_pot=True)
-        if tokened and tokened != anon:
+        if tokened and tokened not in targets:
             targets.append(tokened)
     targets.append(_relay_stream_url(media, client))
 
@@ -3177,6 +3197,7 @@ async def health():
         "warp_modes": {m: (v.get("proxy") or v.get("error")) for m, v in _warp_states.items()},
         "proxy": bool(PROXY_URL),
         "relay": GN_RELAY or None,
+        "relay_bases": len(_relay_bases()),
         "cookies": {"lines": cookie_lines, "http_only": cookie_http_only},
         "auth": {
             "mode": "oauth",

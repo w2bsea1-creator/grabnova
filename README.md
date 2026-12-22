@@ -62,6 +62,15 @@ uploaded `cookies.txt` dies after a day or two. The stable fix is a **PO-token p
 Either way `GET /api/health` shows `pot_mode` (`script` / `http` / `null`),
 `pot_script_ready` and the detected `js_runtime` version.
 
+### 1440p / 2160p need a clean address, not cookies
+
+YouTube gates datacenter ranges (Vercel **and** Cloudflare) for everything above
+1080p, and often for 1080p too, whatever client or PO token is used. The only
+cookie-free fix is a relay on an address that looks like a normal visitor:
+`relay-node/` runs the identical ladder over `node:http`, so it can live on a
+free Oracle/Koyeb instance or a home machine, and `GN_RELAY_URL_2` lets the app
+fall back between two relays. Steps: `relay-node/README.md`.
+
 ### The relay plays anonymously on purpose
 
 A PO token is minted for **one** client and carries that client's `visitorData`,
@@ -166,6 +175,7 @@ Cloudflare Worker - free plan, no card, 100k requests/day.
 1. Open <https://dash.cloudflare.com> -> **Workers & Pages** -> **Create** ->
    **Start with Hello World!** (free, no billing).
 2. Replace `worker.js` with the contents of [`cloudflare-worker/worker.js`](cloudflare-worker/worker.js)
+├── relay-node/            # Same relay logic on node:http - a clean IP needs no cookies
    and click **Deploy**.
 3. Copy the URL it gives you (`https://grabnova-relay.<you>.workers.dev`).
 4. In Vercel -> project **grabnova** -> **Settings** -> **Environment Variables**,
