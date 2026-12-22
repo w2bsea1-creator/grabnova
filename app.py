@@ -213,6 +213,15 @@ async def _get_session_user(request: Request):
     return _session_user(ident), None
 
 
+def _guests_allowed() -> bool:
+    """Escape hatch: GN_ALLOW_GUESTS=1 keeps downloads open even with sign-in on.
+
+    Useful the moment a provider is configured but its console side is not ready
+    yet - the owner flips one variable instead of waiting for a deploy.
+    """
+    return (os.environ.get("GN_ALLOW_GUESTS") or "").strip().lower() in ("1", "true", "yes", "on")
+
+
 def _signin_enabled() -> bool:
     """True once at least one provider has its keys.
 
@@ -648,7 +657,8 @@ async def auth_providers(request: Request):
             for pid in PROVIDER_ORDER
         ],
         "any_configured": _signin_enabled(),
-        "signin_required": _signin_enabled(),
+        "signin_required": _signin_enabled() and not _guests_allowed(),
+        "guests_allowed": _guests_allowed(),
     }
 
 
@@ -2962,7 +2972,7 @@ async def index():
 @app.post("/api/extract")
 async def extract_api(request: Request, payload: ExtractReq):
     user, _tokens = await _get_session_user(request)
-    if not user and _signin_enabled():
+    if not user and _signin_enabled() and not _guests_allowed():
         return _auth_json_error()
     url = (payload.url or "").strip()
     if not url:
@@ -3078,7 +3088,7 @@ async def download_video(
     title: Optional[str] = Query("video", description="Video title for download"),
 ):
     user, _tokens = await _get_session_user(request)
-    if not user and _signin_enabled():
+    if not user and _signin_enabled() and not _guests_allowed():
         # Browser navigation (anchor click) -> redirect to login
         return RedirectResponse(url="/login?next=/", status_code=302)
     safe_title = sanitize_filename(title or "video")
