@@ -1611,7 +1611,7 @@ def _relay_failure(exc: Exception, body_text: Optional[str] = None) -> str:
 _RELAY_WINDOW = 1024 * 1024
 _RELAY_WINDOW_STEPS = (1024 * 1024, 512 * 1024, 256 * 1024,
                        64 * 1024, 16 * 1024)
-APP_REV = "pot-22"
+APP_REV = "pot-23"
 
 
 _grab_state: dict = {"checked": 0.0, "ready": False}
@@ -1728,8 +1728,24 @@ _RELAY_LOOSE = False
 
 
 def _relay_grab_url(video_url: str, media: str, client: Optional[str] = None,
-                    kind: str = "video", height: int = 0) -> Optional[str]:
-    """Turn a pick into a /grab call: the video id plus the rung's itag."""
+                    kind: str = "video", height: int = 0,
+                    use_pot: bool = False) -> Optional[str]:
+    """Turn a pick into a /grab call: the video id plus the rung's itag.
+
+    The PO token is **off by default**. Measured on the live relay:
+
+        /grab itag=315 (2160p60) c=IOS, no token  -> 206, 2160p, 0.14 s
+        /grab itag=315 (2160p60) with a WEB token -> every client
+            {"playability":"LOGIN_REQUIRED","reason":"Sign in to confirm
+             you're not a bot"}
+
+    A token is minted for one client and carries that client's visitorData, so
+    handing it to the ladder poisons every other client: the Worker then plays
+    as IOS/ANDROID_VR while presenting a WEB visitor + WEB token. Playing
+    anonymously is both faster and - for 1440p/2160p - the only thing that
+    works. The token stays as a fallback for the videos where even the
+    anonymous clients are refused.
+    """
     vid = _youtube_id(video_url or "") or ""
     if not vid or not media:
         return None
@@ -1743,9 +1759,11 @@ def _relay_grab_url(video_url: str, media: str, client: Optional[str] = None,
     url = f"{GN_RELAY}/grab?u={quote(vid, safe='')}"
     if not _RELAY_LOOSE:
         url += f"&itag={quote(itag, safe='')}"
-    token, visitor = _yt_pot(vid)
-    # A token is only useful to the clients that accept one, so let the Worker
-    # lead with those instead of pinning the client that minted this pick.
+    token, visitor = ("", "")
+    if use_pot:
+        token, visitor = _yt_pot(vid)
+    # Pin the client that minted this rung - but never while sending a token,
+    # because the token only fits the client that minted *it* (WEB).
     if client and not token:
         url += f"&c={quote(client, safe='')}"
     if kind:
@@ -1756,6 +1774,7 @@ def _relay_grab_url(video_url: str, media: str, client: Optional[str] = None,
         url += f"&pot={quote(token, safe='')}"
         if visitor:
             url += f"&vd={quote(visitor, safe='')}"
+        url += "&c=" + quote("WEB", safe="")
     return url
 
 
@@ -1768,13 +1787,41 @@ def _relay_open(media: str, client: Optional[str] = None,
     inside the same invocation, which is what keeps googlevideo happy.
     """
     headers = {"User-Agent": "GrabNova/1.0", "Range": byte_range}
-    target = None
-    if _relay_grab_ready():
-        target = _relay_grab_url(video_url, media, client, kind, height)
-    if not target:
-        target = _relay_stream_url(media, client)
-    req = urllib.request.Request(target, headers=headers)
-    return urllib.request.urlopen(req, timeout=120)
+    grab_ready = _relay_grab_ready()
+    targets = []
+    if grab_ready:
+        anon = _relay_grab_url(video_url, media, client, kind, height)
+        if anon:
+            targets.append(anon)
+        tokened = _relay_grab_url(video_url, media, client, kind, height, use_pot=True)
+        if tokened and tokened != anon:
+            targets.append(tokened)
+    targets.append(_relay_stream_url(media, client))
+
+    last: Optional[Exception] = None
+    for target in targets:
+        req = urllib.request.Request(target, headers=headers)
+        try:
+            resp = urllib.request.urlopen(req, timeout=120)
+        except urllib.error.HTTPError as exc:
+            last = exc
+            # 416 means our Range is past the end: that is the caller's business,
+            # not a refused stream, so hand it straight back.
+            if exc.code == 416:
+                raise
+            continue
+        except Exception as exc:  # noqa: BLE001
+            last = exc
+            continue
+        if resp.status in (200, 206):
+            return resp
+        try:
+            resp.close()
+        except Exception:  # noqa: BLE001
+            pass
+    if last is not None:
+        raise last
+    raise RuntimeError("relay refused every route")
 
 
 def _yt_refresh_pick(url: str, pick: dict) -> Optional[dict]:
@@ -3371,6 +3418,50 @@ async def yt_test(url: str = Query(""), pot: int = Query(0),
                            "best": {"q": best.get("quality"), "h": best.get("height"),
                                     "mb": round(_yt_total(best, audio_pick) / 1048576, 2)},
                            "rungs": rows}
+        payload["ok"] = True
+        payload["elapsed"] = round(time.time() - started, 2)
+        return payload
+    if src == "clients":
+        # Which innertube clients does the relay get away with, and how tall can
+        # each one go? This is the table that settles "is 2160p possible without
+        # cookies from a datacenter IP" for a given video.
+        def _table():
+            from concurrent.futures import ThreadPoolExecutor
+            vid = _youtube_id(url) or ""
+            names = ["TVHTML5_SIMPLY_EMBEDDED_PLAYER", "WEB_EMBEDDED_PLAYER",
+                     "ANDROID_VR", "IOS", "MWEB", "WEB", "TVHTML5"]
+            base = f"{GN_RELAY}/info?u={quote(vid, safe='')}"
+
+            def one(name):
+                target = f"{base}&client={quote(name, safe='')}&debug=1"
+                try:
+                    req = urllib.request.Request(target, headers={"User-Agent": _STREAM_UA})
+                    with urllib.request.urlopen(req, timeout=25) as resp:
+                        blob = json.loads(resp.read().decode("utf-8", "replace") or "{}")
+                except Exception as exc:  # noqa: BLE001
+                    return {"client": name, "error": f"{type(exc).__name__}: {str(exc)[:60]}"}
+                attempts = blob.get("attempts") or []
+                a = attempts[0] if attempts else {}
+                fmts = blob.get("formats") or []
+                heights = [int(f.get("height") or 0) for f in fmts]
+                return {"client": name,
+                        "ok": bool(blob.get("ok")),
+                        "playability": a.get("playability") or "",
+                        "reason": (a.get("reason") or "")[:70],
+                        "formats": len(fmts),
+                        "max_height": max(heights) if heights else 0,
+                        "h1440": any(h >= 1440 for h in heights)}
+
+            rows = []
+            pool = ThreadPoolExecutor(max_workers=7)
+            try:
+                for row in pool.map(one, names):
+                    rows.append(row)
+            finally:
+                pool.shutdown(wait=False)
+            return rows
+
+        payload["clients"] = await asyncio.get_event_loop().run_in_executor(None, _table)
         payload["ok"] = True
         payload["elapsed"] = round(time.time() - started, 2)
         return payload
