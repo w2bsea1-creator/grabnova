@@ -1,0 +1,19 @@
+# Render free web service for the relay (no card needed).
+#
+# Render -> New -> Blueprint -> pick this repo -> it reads this file.
+# Free plan sleeps after 15 minutes idle; the first request afterwards takes
+# ~40 s, which the app tolerates because the relay is only the first attempt.
+services:
+  - type: web
+    name: grabnova-relay
+    runtime: node
+    plan: free
+    region: frankfurt
+    buildCommand: echo "no build step"
+    startCommand: node relay-node/server.mjs
+    healthCheckPath: /health
+    envVars:
+      - key: PORT
+        value: "8080"
+      - key: NODE_VERSION
+        value: "22"

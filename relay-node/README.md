@@ -31,8 +31,31 @@ cloudflared tunnel --url http://localhost:8080
 - `node relay-node/server.mjs` (or wrap it in a systemd unit, `PORT=8080`).
 - Open port 8080 in the instance's security list, or put Caddy in front for https.
 
-**3. Koyeb / Render / Fly.io free tier** — new "worker/app" from this repo,
-run command `node relay-node/server.mjs`, health check path `/health`.
+**3. Render free tier (no card)** — New → **Blueprint** → pick this repo: the
+repo ships `render.yaml`, so the service (run command `node relay-node/server.mjs`,
+health `/health`, free plan) is created for you. Free instances sleep after 15
+minutes idle and take ~40 s to wake, so keep the home relay as the primary.
+
+**4. Hugging Face Spaces / Fly / Northflank (Docker)** —
+`relay-node/Dockerfile` builds the whole relay, no build step. On Spaces pick the
+**Docker** SDK and set the app port to `8080`.
+
+**5. Koyeb** — *Koyeb was absorbed into Mistral in Dec 2026 and its sign-up now
+shows "Stay tuned", so treat it as unavailable.*
+
+### Keep the URL stable (ngrok, free, no card)
+
+`cloudflared tunnel --url` prints a random `trycloudflare.com` host that changes
+on every restart. ngrok gives **one permanent static domain** on the free plan:
+
+```
+# once
+ngrok config add-authtoken <token from dashboard.ngrok.com>
+# every start - same URL forever
+ngrok http --domain=your-name.ngrok-free.app 8080
+```
+
+Then `GN_RELAY_URL` never has to change again.
 
 Anything that gives you a public https URL works.
 
