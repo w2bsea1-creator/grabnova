@@ -1556,7 +1556,10 @@ def _relay_info(url: str) -> Optional[dict]:
         time.sleep(0.4)
 
     if not data:
-        _log("relay: info gave up")
+        _log("relay: info gave up - trying public mirrors")
+        flat = _ytfree_info(url)
+        if flat:
+            return flat
         return None
 
     raw = list(data.get("formats") or [])
@@ -1597,6 +1600,89 @@ def _relay_info(url: str) -> Optional[dict]:
     }
 
 
+# --- public mirrors: the relay-free fallback --------------------------------
+# Piped / Invidious instances already solved "play YouTube from a server" - they
+# extract and then stream the bytes through their own proxy endpoint. Using them
+# means a download can work with no relay, no cookies and no account at all.
+# It is best-effort by nature (an instance can die any day), which is why it sits
+# *behind* the relay instead of replacing it.
+try:  # the module is optional: a broken import must not take the site down
+    import ytfree  # type: ignore
+except Exception as _ytfree_exc:  # noqa: BLE001
+    ytfree = None  # type: ignore
+    _log(f"ytfree: import failed: {_ytfree_exc}")
+
+_FREESTREAM_UA = ("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
+                  "(KHTML, like Gecko) Chrome/131.0 Safari/537.36")
+_ytfree_cache: dict = {}
+_ytfree_state: dict = {"note": "", "backend": "", "at": 0.0}
+
+
+def _fmt_duration(seconds: int) -> str:
+    seconds = int(seconds or 0)
+    if not seconds:
+        return ""
+    m, sec = divmod(seconds, 60)
+    h, m = divmod(m, 60)
+    return f"{h:d}:{m:02d}:{sec:02d}" if h else f"{m:02d}:{sec:02d}"
+
+
+def _ytfree_info(url: str, vid: str = "") -> Optional[dict]:
+    """Ask the public instances for this video. Same shape as _relay_info."""
+    global _ytfree_state
+    if ytfree is None:
+        return None
+    vid = vid or (_youtube_id(url) or "")
+    if not vid:
+        return None
+    hit = _ytfree_cache.get(vid)
+    if hit and hit[0] > time.time():
+        return hit[1]
+    payload, errors = ytfree.resolve(vid)
+    if not payload or not payload.get("options"):
+        _ytfree_state = {"note": "; ".join(errors[-4:]), "backend": "", "at": time.time()}
+        _log(f"ytfree: no instance answered ({'; '.join(errors[-3:])})")
+        return None
+    options = payload.get("options") or []
+    info = {
+        "success": True,
+        "_client": "mirror:" + str(payload.get("backend") or ""),
+        "title": payload.get("title") or "Video",
+        "thumbnail": payload.get("thumbnail") or f"https://i.ytimg.com/vi/{vid}/hqdefault.jpg",
+        "duration": _fmt_duration(payload.get("duration") or 0),
+        "platform": "YouTube",
+        "url": url,
+        "options": options,
+    }
+    _ytfree_state = {"note": "", "backend": str(payload.get("backend") or ""), "at": time.time()}
+    _log(f"ytfree: {payload.get('backend')} served {len(options)} rungs for {vid}")
+    if len(_ytfree_cache) > 40:
+        _ytfree_cache.clear()
+    _ytfree_cache[vid] = (time.time() + 900, info)
+    return info
+
+
+def _ytfree_open(media: str, byte_range: str):
+    """Range-fetch one window straight from the instance's proxy."""
+    req = urllib.request.Request(media, headers={
+        "User-Agent": _FREESTREAM_UA,
+        "Range": byte_range,
+        "Accept": "*/*",
+        "Accept-Language": "en-US,en;q=0.9",
+    })
+    return urllib.request.urlopen(req, timeout=90)
+
+
+def _ytfree_row(format_id: str) -> Optional[dict]:
+    """Pick-shaped dict for a mirror rung, so the mux/serve code can reuse it."""
+    if ytfree is None or not ytfree.is_ext(format_id):
+        return None
+    media = ytfree.decode_ext(format_id)
+    if not media:
+        return None
+    return {"format_id": format_id, "media": media, "client": None}
+
+
 def _relay_stream_url(media: str, client: Optional[str] = None) -> str:
     url = f"{GN_RELAY}/stream?u={quote(media, safe='')}"
     if client:
@@ -1629,7 +1715,7 @@ def _relay_failure(exc: Exception, body_text: Optional[str] = None) -> str:
 _RELAY_WINDOW = 1024 * 1024
 _RELAY_WINDOW_STEPS = (1024 * 1024, 512 * 1024, 256 * 1024,
                        64 * 1024, 16 * 1024)
-APP_REV = "pot-23"
+APP_REV = "pot-24"
 
 
 _grab_state: dict = {"checked": 0.0, "ready": False}
@@ -1871,8 +1957,12 @@ def _relay_stream_windows(pick: dict, start: int = 0, total: Optional[int] = Non
     a 403 simply means "ask for less" (or "the URL is burnt" - then the caller
     re-mints and starts over).
     """
-    media = _relay_decode(pick["format_id"])
-    client = _relay_client_of(pick["format_id"])
+    mirror = _ytfree_row(pick.get("format_id"))
+    if mirror:
+        media, client = mirror["media"], None
+    else:
+        media = _relay_decode(pick["format_id"])
+        client = _relay_client_of(pick["format_id"])
     known = int(total or pick.get("filesize") or 0)
     pos = max(0, int(start))
     step = 0
@@ -1885,9 +1975,13 @@ def _relay_stream_windows(pick: dict, start: int = 0, total: Optional[int] = Non
         if known:
             end = min(end, known - 1)
         try:
-            resp = _relay_open(media, client, f"bytes={pos}-{end}", video_url,
-                               "audio" if not pick.get("height") else "video",
-                               int(pick.get("height") or 0))
+            if mirror:
+                # The instance is doing the fetching for us; it honours Range.
+                resp = _ytfree_open(media, f"bytes={pos}-{end}")
+            else:
+                resp = _relay_open(media, client, f"bytes={pos}-{end}", video_url,
+                                   "audio" if not pick.get("height") else "video",
+                                   int(pick.get("height") or 0))
         except urllib.error.HTTPError as exc:  # noqa: PERF203
             if exc.code in (403, 416) and step + 1 < len(_RELAY_WINDOW_STEPS):
                 step += 1
@@ -1898,8 +1992,12 @@ def _relay_stream_windows(pick: dict, start: int = 0, total: Optional[int] = Non
             fresh = refresh(pick) if (refresh and refreshes < 8) else None
             if fresh and fresh.get("format_id") != pick.get("format_id"):
                 pick = fresh
-                media = _relay_decode(pick["format_id"])
-                client = _relay_client_of(pick["format_id"])
+                mirror = _ytfree_row(pick.get("format_id"))
+                if mirror:
+                    media, client = mirror["media"], None
+                else:
+                    media = _relay_decode(pick["format_id"])
+                    client = _relay_client_of(pick["format_id"])
                 if not known:
                     known = int(pick.get("filesize") or 0)
                 step = 0
@@ -1983,9 +2081,16 @@ def _relay_probe(format_id: str) -> bool:
     cached = _relay_probe_cache.get(format_id)
     if cached is not None:
         return cached
-    media = _relay_decode(format_id)
+    mirror = _ytfree_row(format_id)
+    media = mirror["media"] if mirror else _relay_decode(format_id)
     ok = False
-    if media:
+    if mirror:
+        try:
+            with _ytfree_open(media, "bytes=0-1") as resp:
+                ok = resp.status in (200, 206) and bool(resp.read(2))
+        except Exception:  # noqa: BLE001
+            ok = False
+    elif media:
         try:
             req = urllib.request.Request(
                 _relay_stream_url(media, _relay_client_of(format_id)),
@@ -3198,6 +3303,9 @@ async def health():
         "proxy": bool(PROXY_URL),
         "relay": GN_RELAY or None,
         "relay_bases": len(_relay_bases()),
+        "mirrors": {"module": ytfree is not None,
+                    "last_backend": _ytfree_state.get("backend") or None,
+                    "last_note": _ytfree_state.get("note") or ""},
         "cookies": {"lines": cookie_lines, "http_only": cookie_http_only},
         "auth": {
             "mode": "oauth",
@@ -3440,6 +3548,48 @@ async def yt_test(url: str = Query(""), pot: int = Query(0),
                                     "mb": round(_yt_total(best, audio_pick) / 1048576, 2)},
                            "rungs": rows}
         payload["ok"] = True
+        payload["elapsed"] = round(time.time() - started, 2)
+        return payload
+    if src == "mirrors":
+        # Can this deployment reach the public Piped/Invidious instances at all?
+        # That is the question that decides whether a download can work with no
+        # relay, no cookies and no account.
+        def _mirrors():
+            from concurrent.futures import ThreadPoolExecutor
+            vid = _youtube_id(url) or ""
+            if ytfree is None:
+                return {"ok": False, "error": "ytfree module missing"}
+            jobs = [("piped", b) for b in ytfree.PIPED_INSTANCES] + \
+                   [("invidious", b) for b in ytfree.INVIDIOUS_INSTANCES]
+
+            def one(job):
+                kind, base = job
+                began = time.time()
+                try:
+                    found = ytfree._piped(base, vid) if kind == "piped" else ytfree._invidious(base, vid)
+                    heights = [r.get("height") or 0 for r in found["rows"]]
+                    return {"backend": kind, "base": base, "ok": True,
+                            "rows": len(found["rows"]),
+                            "max_height": max(heights) if heights else 0,
+                            "title": str(found.get("title") or "")[:60],
+                            "seconds": round(time.time() - began, 2)}
+                except Exception as exc:  # noqa: BLE001
+                    return {"backend": kind, "base": base, "ok": False,
+                            "error": f"{type(exc).__name__}: {str(exc)[:90]}",
+                            "seconds": round(time.time() - began, 2)}
+
+            rows = []
+            pool = ThreadPoolExecutor(max_workers=10)
+            try:
+                for row in pool.map(one, jobs):
+                    rows.append(row)
+            finally:
+                pool.shutdown(wait=False)
+            return {"ok": any(r["ok"] for r in rows), "rows": rows,
+                    "working": [r["base"] for r in rows if r["ok"]]}
+
+        payload["mirrors"] = await asyncio.get_event_loop().run_in_executor(None, _mirrors)
+        payload["ok"] = bool(payload["mirrors"].get("ok"))
         payload["elapsed"] = round(time.time() - started, 2)
         return payload
     if src == "clients":
