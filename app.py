@@ -1338,12 +1338,23 @@ def _youtube_id(url: str) -> Optional[str]:
     return m.group(1) if m else None
 
 
+# ngrok's free plan answers any browser-looking request with a warning page
+# instead of our JSON. One header opts out, and every relay call carries it so a
+# relay behind ngrok behaves exactly like one behind Cloudflare.
+RELAY_HEADERS = {
+    "ngrok-skip-browser-warning": "true",
+    "User-Agent": "GrabNova/1.0 (+https://grabnova.vercel.app)",
+}
+
+
 def _http_json(url: str, timeout: float = 12.0):
-    req = urllib.request.Request(url, headers={
+    headers = {
         "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
                       "(KHTML, like Gecko) Chrome/131.0 Safari/537.36",
         "Accept": "application/json",
-    })
+    }
+    headers.update(RELAY_HEADERS)
+    req = urllib.request.Request(url, headers=headers)
     with urllib.request.urlopen(req, timeout=timeout) as resp:
         return json.loads(resp.read().decode("utf-8", "replace"))
 
@@ -1891,7 +1902,8 @@ def _relay_open(media: str, client: Optional[str] = None,
     /stream replays a URL minted by an earlier request; /grab mints and streams
     inside the same invocation, which is what keeps googlevideo happy.
     """
-    headers = {"User-Agent": "GrabNova/1.0", "Range": byte_range}
+    headers = dict(RELAY_HEADERS)
+    headers["Range"] = byte_range
     grab_ready = _relay_grab_ready()
     targets = []
     if grab_ready:
@@ -2094,7 +2106,7 @@ def _relay_probe(format_id: str) -> bool:
         try:
             req = urllib.request.Request(
                 _relay_stream_url(media, _relay_client_of(format_id)),
-                headers={"Range": "bytes=0-1", "User-Agent": "GrabNova/probe"})
+                headers={**RELAY_HEADERS, "Range": "bytes=0-1"})
             with urllib.request.urlopen(req, timeout=15) as resp:
                 ok = resp.status in (200, 206) and bool(resp.read(2))
         except Exception:  # noqa: BLE001
@@ -2691,7 +2703,7 @@ async def _relay_stream_response(pick: dict, name: str, request,
     target += f"&name={quote(filename, safe='')}"
 
     def _open():
-        req = urllib.request.Request(target, headers={"User-Agent": _STREAM_UA})
+        req = urllib.request.Request(target, headers={**RELAY_HEADERS, "User-Agent": _STREAM_UA})
         rng = request.headers.get("range")
         if rng:
             req.add_header("Range", rng)
@@ -3447,8 +3459,7 @@ async def yt_test(url: str = Query(""), pot: int = Query(0),
             pick_opt = info["options"][idx]
             media = _relay_decode(pick_opt["format_id"])
             target = _relay_stream_url(media, _relay_client_of(pick_opt["format_id"]))
-            req = urllib.request.Request(target, headers={"Range": rg or "bytes=0-2047",
-                                                          "User-Agent": "GrabNova/test"})
+            req = urllib.request.Request(target, headers={**RELAY_HEADERS, "Range": rg or "bytes=0-2047"})
             try:
                 with urllib.request.urlopen(req, timeout=60) as resp:
                     blob = resp.read(2048)

@@ -57,6 +57,11 @@ ngrok http --domain=your-name.ngrok-free.app 8080
 
 Then `GN_RELAY_URL` never has to change again.
 
+> **ngrok note:** the free plan shows a browser warning page to browser-looking
+> requests. The worker ladder and the app both send
+> `ngrok-skip-browser-warning: true` (see `RELAY_HEADERS` in `app.py`), so the
+> relay answers JSON instead of HTML with no upgrade needed.
+
 Anything that gives you a public https URL works.
 
 ## Point the app at it
