@@ -3664,9 +3664,9 @@ async def yt_test(url: str = Query(""), pot: int = Query(0),
         payload["elapsed"] = round(time.time() - started, 2)
         return payload
     if src == "cobalt":
-        # Which public cobalt instances will take this video right now, and from
-        # which of them does a real byte actually come back? That is the whole
-        # question behind "can YouTube work with no relay and no PC at all".
+        # Which public cobalt instances will take this video right now? A 1440p
+        # request is sent to each one and the answer code is reported, which is
+        # the whole question behind "can YouTube work with no relay and no PC".
         def _cobalt_probe():
             from concurrent.futures import ThreadPoolExecutor
             if cobalt is None:
@@ -3676,34 +3676,37 @@ async def yt_test(url: str = Query(""), pot: int = Query(0),
             except Exception as exc:  # noqa: BLE001
                 apis = []
                 payload["directory_error"] = f"{type(exc).__name__}: {exc}"
+            body = {"url": url, "videoQuality": "1440", "downloadMode": "auto",
+                    "filenameStyle": "basic", "youtubeVideoCodec": "h264"}
 
             def one(api):
                 began = time.time()
-                errors: list = []
+                row = {"api": api}
                 try:
-                    got = cobalt.resolve(url, "1440", errors)
-                    ok = bool(got and got.get("url"))
-                    row = {"api": api, "ok": ok, "seconds": round(time.time() - began, 2)}
-                    if ok:
-                        row["status"] = got.get("status")
-                        row["height"] = got.get("height")
-                        row["served_by"] = got.get("backend")
-                        row["url_head"] = str(got.get("url"))[:80]
-                    else:
-                        row["error"] = "; ".join(errors[-2:])[:160] or "no answer"
-                    return row
+                    data = cobalt._post(api, body, timeout=12.0)
                 except Exception as exc:  # noqa: BLE001
-                    return {"api": api, "ok": False,
-                            "error": f"{type(exc).__name__}: {str(exc)[:120]}",
-                            "seconds": round(time.time() - began, 2)}
+                    row.update({"ok": False, "error": f"{type(exc).__name__}: {str(exc)[:110]}"})
+                    row["seconds"] = round(time.time() - began, 2)
+                    return row
+                got = cobalt._read(data, api, "1440")
+                row["status"] = str((data or {}).get("status") or "?")
+                if got:
+                    row.update({"ok": True, "height": got.get("height"),
+                                "url_head": str(got.get("url"))[:70]})
+                else:
+                    err = (data or {}).get("error") or {}
+                    row.update({"ok": False,
+                                "error": str(err.get("code") if isinstance(err, dict) else err)[:110]})
+                row["seconds"] = round(time.time() - began, 2)
+                return row
 
-            pool = ThreadPoolExecutor(max_workers=6)
+            pool = ThreadPoolExecutor(max_workers=8)
             try:
-                rows = list(pool.map(one, apis[:6]))
+                rows = list(pool.map(one, apis[:10]))
             finally:
                 pool.shutdown(wait=False)
-            return {"ok": any(r["ok"] for r in rows), "instances": len(apis), "rows": rows,
-                    "working": [r.get("served_by") for r in rows if r["ok"]]}
+            return {"ok": any(r.get("ok") for r in rows), "instances": len(apis),
+                    "rows": rows, "working": [r["api"] for r in rows if r.get("ok")]}
 
         payload["cobalt"] = await asyncio.get_event_loop().run_in_executor(None, _cobalt_probe)
         payload["ok"] = bool(payload["cobalt"].get("ok"))
