@@ -5,12 +5,14 @@ module takes the other road - the one the "save from" sites take - a public
 cobalt instance does the extraction on *its* clean address, then hands back a
 URL that streams the finished file. Nothing to host, nothing to pay, no cookies.
 
-The instance list is not hardcoded in the hope of staying alive: it is read from
-the community tracker (instances.cobalt.best), filtered down to the instances
-that report YouTube working and require no API key, and sorted by score. A small
-seed list is appended in case the tracker itself is unreachable.
+Two sources of instances:
+  * the community tracker (both its current and its legacy endpoint), filtered
+    to instances that report YouTube working, are online, and want no API key
+  * a seed list of hosts known to answer without authentication, used when the
+    tracker itself is down (it is, often) and appended otherwise
 
-Everything is best-effort. A dead or keyed instance is skipped, never raised.
+Everything is best-effort. A dead, keyed or turnstile-gated instance is skipped,
+never raised; the first instance that answers wins.
 """
 
 from __future__ import annotations
@@ -21,35 +23,56 @@ import urllib.error
 import urllib.request
 
 UA = "GrabNova/1.0 (+https://grabnova.vercel.app)"
-DIRECTORY = "https://instances.cobalt.best/instances.json"
 
-SEEDS = [
-    "https://cobalt-api.kwiatekmiki.com",
-    "https://cobalt-backend.canine.tools",
+DIRECTORIES = [
+    "https://instances.cobalt.best/instances.json",
+    "https://instances.cobalt.best/api/instances.json",
 ]
+
+# Hosts seen answering YouTube without an API key or a session token. Order is
+# deliberate: the ones that have answered most often sit first.
+SEEDS = [
+    "https://cobalt-api.meowing.de",
+    "https://cobalt-backend.canine.tools",
+    "https://capi.3kh0.net",
+    "https://cobalt-api.kwiatekmiki.com",
+]
+
+# Instances that can never answer us without a browser: excluded even when the
+# tracker claims they are online, so a request is not wasted on them.
+BLOCKED_HOSTS = ("api.cobalt.tools", ".imput.net")
 
 _dir_state: dict = {"at": 0.0, "apis": []}
 
 
-def directory(timeout: float = 8.0) -> list:
-    """YouTube-capable, key-free cobalt APIs, best score first."""
+def _usable(api: str) -> bool:
+    host = api.split("//", 1)[-1].split("/", 1)[0].lower()
+    return not any(bad in host for bad in BLOCKED_HOSTS)
+
+
+def directory(timeout: float = 6.0) -> list:
+    """YouTube-capable, key-free cobalt APIs, best score first, seeds last."""
     now = time.time()
     if _dir_state["apis"] and now - _dir_state["at"] < 3600:
         return list(_dir_state["apis"])
-    rows = []
-    try:
-        req = urllib.request.Request(DIRECTORY, headers={
-            "User-Agent": UA, "Accept": "application/json"})
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            rows = json.loads(resp.read().decode("utf-8", "replace") or "[]")
-    except Exception:  # noqa: BLE001
-        rows = []
+    rows: list = []
+    for url in DIRECTORIES:
+        try:
+            req = urllib.request.Request(url, headers={
+                "User-Agent": UA, "Accept": "application/json"})
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                parsed = json.loads(resp.read().decode("utf-8", "replace") or "[]")
+            if isinstance(parsed, list) and parsed:
+                rows = parsed
+                break
+        except Exception:  # noqa: BLE001
+            continue
     scored = []
-    for row in rows if isinstance(rows, list) else []:
+    for row in rows:
         if not isinstance(row, dict):
             continue
         api = str(row.get("api") or "").strip()
-        if not api or row.get("online") is False:
+        if not api or row.get("online") is False or not _usable(api):
             continue
         if str(row.get("protocol") or "https").lower() != "https":
             continue
@@ -68,8 +91,8 @@ def directory(timeout: float = 8.0) -> list:
     return list(apis)
 
 
-def _post(api: str, body: dict, timeout: float = 25.0) -> dict:
-    """POST the cobalt payload; tolerate both the new and the old path."""
+def _post(api: str, body: dict, timeout: float = 10.0) -> dict:
+    """POST the cobalt payload; tolerate both the current and the legacy path."""
     data = json.dumps(body).encode("utf-8")
     headers = {"User-Agent": UA, "Accept": "application/json",
                "Content-Type": "application/json"}
@@ -103,8 +126,27 @@ def _height(label) -> int:
     return int(digits) if digits else 0
 
 
-def resolve(video_url: str, quality: str = "1440", errors=None) -> dict | None:
-    """First instance that answers with a streamable URL wins."""
+def _read(data, api: str, quality: str) -> dict | None:
+    """Normalise a cobalt answer - current, picker and legacy shapes alike."""
+    if not isinstance(data, dict):
+        return None
+    status = str(data.get("status") or "")
+    if status in ("tunnel", "redirect", "stream", "success") and data.get("url"):
+        return {"backend": api, "url": str(data["url"]),
+                "filename": str(data.get("filename") or ""),
+                "height": _height(quality) or 0, "status": status}
+    if status == "picker":
+        items = [i for i in (data.get("picker") or [])
+                 if isinstance(i, dict) and i.get("url")]
+        if items:
+            best = max(items, key=lambda i: _height(i.get("quality")))
+            return {"backend": api, "url": str(best["url"]), "filename": "",
+                    "height": _height(best.get("quality")), "status": status}
+    return None
+
+
+def attempt(api: str, video_url: str, quality: str = "1440") -> dict | None:
+    """Ask exactly one instance. None when it refuses or cannot be reached."""
     body = {
         "url": video_url,
         "videoQuality": str(quality),
@@ -112,32 +154,24 @@ def resolve(video_url: str, quality: str = "1440", errors=None) -> dict | None:
         "filenameStyle": "basic",
         "youtubeVideoCodec": "h264",
     }
-    for api in directory()[:8]:
-        try:
-            data = _post(api, body)
-        except Exception as exc:  # noqa: BLE001
+    try:
+        data = _post(api, body)
+    except Exception:  # noqa: BLE001
+        return None
+    return _read(data, api, quality)
+
+
+def resolve(video_url: str, quality: str = "1440", errors=None) -> dict | None:
+    """First instance that answers with a streamable URL wins."""
+    deadline = time.time() + 25
+    for api in directory():
+        if time.time() > deadline:
             if errors is not None:
-                errors.append(f"{api}: {str(exc)[:90]}")
-            continue
-        if not isinstance(data, dict):
-            if errors is not None:
-                errors.append(f"{api}: unreadable answer")
-            continue
-        status = str(data.get("status") or "")
-        if status in ("tunnel", "redirect") and data.get("url"):
-            return {"backend": api, "url": str(data["url"]),
-                    "filename": str(data.get("filename") or ""),
-                    "height": _height(quality) or 0, "status": status}
-        if status == "picker":
-            items = [i for i in (data.get("picker") or []) if isinstance(i, dict)
-                     and i.get("url")]
-            if items:
-                best = max(items, key=lambda i: _height(i.get("quality")))
-                return {"backend": api, "url": str(best["url"]),
-                        "filename": "", "height": _height(best.get("quality")),
-                        "status": status}
-        code = ((data.get("error") or {}).get("code") if isinstance(data.get("error"), dict)
-                else None) or status or "error"
+                errors.append("time budget spent")
+            break
+        got = attempt(api, video_url, quality)
+        if got:
+            return got
         if errors is not None:
-            errors.append(f"{api}: {code}")
+            errors.append(f"{api}: no usable answer")
     return None
