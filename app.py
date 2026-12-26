@@ -3755,8 +3755,11 @@ async def yt_test(url: str = Query(""), pot: int = Query(0),
             vid = _youtube_id(url) or ""
             if ytfree is None:
                 return {"ok": False, "error": "ytfree module missing"}
-            jobs = [("piped", b) for b in ytfree.PIPED_INSTANCES] + \
-                   [("invidious", b) for b in ytfree.INVIDIOUS_INSTANCES]
+            piped, invidious = ytfree.lists()
+            jobs = ([("invidious", b) for b in invidious] + [("piped", b) for b in piped])
+            payload["lists"] = {"piped": len(piped), "invidious": len(invidious),
+                                "live_piped": len(ytfree._live_state.get("piped") or []),
+                                "live_invidious": len(ytfree._live_state.get("invidious") or [])}
 
             def one(job):
                 kind, base = job

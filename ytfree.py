@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import base64
 import json
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -42,6 +43,55 @@ INVIDIOUS_INSTANCES = [
     "https://iv.melmac.space",
     "https://invidious.f5.si",
 ]
+
+
+# The lists below are the 2025 documentation lists and most of those hosts are
+# gone. Two community datasets are re-generated every hour from live probes, so
+# the instances that answer *today* are read at runtime instead of trusted from
+# a hardcoded list. The bundled lists stay as the last resort.
+LIVE_SOURCES = {
+    "piped": "https://raw.githubusercontent.com/jayxdcode/piped-instances/main/public/minimal.json",
+    "invidious": "https://raw.githubusercontent.com/train233kei/invidious-watch/main/instances.json",
+}
+LIVE_TTL = 900.0
+_live_state: dict = {"at": 0.0, "piped": [], "invidious": []}
+
+
+def live_lists(timeout: float = 8.0) -> tuple:
+    """(piped, invidious) hosts that a live prober saw working, newest first."""
+    now = time.time()
+    if now - _live_state["at"] < LIVE_TTL and (_live_state["piped"] or _live_state["invidious"]):
+        return list(_live_state["piped"]), list(_live_state["invidious"])
+
+    piped: list = []
+    invidious: list = []
+    try:
+        data = _get(LIVE_SOURCES["piped"], timeout)
+        for row in (data.get("instances") or []):
+            api = str((row or {}).get("api_url") or "").strip().rstrip("/")
+            if api.startswith("http") and row.get("isLatest") is not False:
+                piped.append(api)
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        data = _get(LIVE_SOURCES["invidious"], timeout)
+        video = ((data.get("endpoints") or {}).get("video") or {})
+        for url in (video.get("working_instances") or []):
+            if isinstance(url, str) and url.startswith("http"):
+                invidious.append(url.rstrip("/"))
+    except Exception:  # noqa: BLE001
+        pass
+
+    _live_state.update({"at": now, "piped": piped, "invidious": invidious})
+    return list(piped), list(invidious)
+
+
+def lists() -> tuple:
+    """Live instances first, then the bundled fallbacks, without duplicates."""
+    live_piped, live_invidious = live_lists()
+    piped = list(dict.fromkeys(live_piped + PIPED_INSTANCES))
+    invidious = list(dict.fromkeys(live_invidious + INVIDIOUS_INSTANCES))
+    return piped, invidious
 
 
 def encode_ext(url: str) -> str:
@@ -209,18 +259,21 @@ def _payload(found: dict, vid: str) -> dict:
 
 
 def resolve(vid: str, timeout: float = 10.0):
-    """Try every public instance once. Returns (payload, errors)."""
+    """Try every public instance once. Returns (payload, errors).
+
+    Invidious goes first: its proxy endpoint is the one that answers with a real
+    206 and a video/mp4 body, which is what a download needs. Piped hands back
+    googlevideo URLs bound to the instance's own address, so they only work when
+    the instance also proxies them.
+    """
     errors = []
-    for base in PIPED_INSTANCES:
+    piped, invidious = lists()
+    order = ([("invidious", b) for b in invidious] + [("piped", b) for b in piped])
+    for kind, base in order:
+        host = urllib.parse.urlsplit(base).hostname or base
         try:
-            found = _piped(base, vid)
+            found = _invidious(base, vid) if kind == "invidious" else _piped(base, vid)
             return _payload(found, vid), errors
         except Exception as exc:  # noqa: BLE001
-            errors.append(f"piped {urllib.parse.urlsplit(base).hostname}: {type(exc).__name__}")
-    for base in INVIDIOUS_INSTANCES:
-        try:
-            found = _invidious(base, vid)
-            return _payload(found, vid), errors
-        except Exception as exc:  # noqa: BLE001
-            errors.append(f"invidious {urllib.parse.urlsplit(base).hostname}: {type(exc).__name__}")
+            errors.append(f"{kind} {host}: {type(exc).__name__}")
     return None, errors
