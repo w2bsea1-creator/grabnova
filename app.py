@@ -3143,6 +3143,18 @@ async def extract_api(request: Request, payload: ExtractReq):
         return JSONResponse({"success": False, "error": "Please enter a valid video link."}, status_code=400)
     if _relay_enabled() and _is_youtube_url(url):
         info = await asyncio.get_event_loop().run_in_executor(None, _yt_info, url)
+        if not info and _relay_reason == "offline":
+            # The relay is not listening anywhere. That is our problem, not the
+            # user's: this deployment's own address may still be good enough for
+            # the shorter rungs, so answer from it instead of an error page.
+            _log("yt: relay offline - answering from the direct extractor")
+            try:
+                direct = await asyncio.get_event_loop().run_in_executor(None, get_video_info, url)
+            except Exception as exc:  # noqa: BLE001
+                direct = None
+                _log(f"yt: direct extractor failed too: {type(exc).__name__}: {str(exc)[:120]}")
+            if direct:
+                return JSONResponse(direct)
         if not info:
             unavailable = _relay_reason == "unavailable"
             if unavailable:
@@ -3661,6 +3673,28 @@ async def yt_test(url: str = Query(""), pot: int = Query(0),
                                     "mb": round(_yt_total(best, audio_pick) / 1048576, 2)},
                            "rungs": rows}
         payload["ok"] = True
+        payload["elapsed"] = round(time.time() - started, 2)
+        return payload
+    if src == "ytdlp":
+        # The plain question: with no relay in the way, what does yt-dlp get from
+        # this deployment's own address? Heights + the first real error say
+        # everything about whether a relay-free YouTube rung is possible here.
+        def _direct():
+            try:
+                raw = _extract_info_with_fallback(url)
+            except Exception as exc:  # noqa: BLE001
+                bot = _is_bot_error(exc)
+                return {"ok": False, "bot": bot,
+                        "error": f"{type(exc).__name__}: {str(exc)[:220]}"}
+            formats = raw.get("formats") or []
+            heights = sorted({f.get("height") for f in formats if f.get("height")})
+            return {"ok": bool(formats), "title": str(raw.get("title") or "")[:60],
+                    "client": raw.get("extractor_arg") or None,
+                    "formats": len(formats), "max_height": heights[-1] if heights else 0,
+                    "heights": heights[-6:]}
+
+        payload["ytdlp"] = await asyncio.get_event_loop().run_in_executor(None, _direct)
+        payload["ok"] = bool(payload["ytdlp"].get("ok"))
         payload["elapsed"] = round(time.time() - started, 2)
         return payload
     if src == "cobalt":
