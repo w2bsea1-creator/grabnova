@@ -1555,6 +1555,12 @@ def _relay_info(url: str) -> Optional[dict]:
         except Exception as exc:  # noqa: BLE001
             _log(f"relay: info attempt {attempt + 1} failed: {type(exc).__name__}: {str(exc)[:100]}")
             data = None
+            # 404 from a tunnel means "no relay is listening on that host at all".
+            # Retrying only adds ~50 s of dead waiting before the free backends
+            # get their turn, so stop here and fall through right away.
+            if getattr(exc, "code", None) == 404:
+                _relay_reason = "offline"
+                break
         if isinstance(data, dict) and data.get("ok"):
             break
         if isinstance(data, dict) and data.get("attempts"):
@@ -1567,10 +1573,17 @@ def _relay_info(url: str) -> Optional[dict]:
         time.sleep(0.4)
 
     if not data:
-        _log("relay: info gave up - trying public mirrors")
+        # Nothing usable from a relay we own. The public cobalt instances are
+        # tried first because they arrive pre-muxed and need no work here, then
+        # the Piped/Invidious rungs as the last resort.
+        _log("relay: info gave up - trying public backends")
+        flat = _cobalt_info(url)
+        if flat:
+            return flat
         flat = _ytfree_info(url)
         if flat:
             return flat
+        _relay_reason = _relay_reason or "offline"
         return None
 
     raw = list(data.get("formats") or [])
@@ -1692,6 +1705,82 @@ def _ytfree_row(format_id: str) -> Optional[dict]:
     if not media:
         return None
     return {"format_id": format_id, "media": media, "client": None}
+
+
+# --- public cobalt instances: the backend that needs no relay at all --------
+# cobalt does the extraction on the instance's own clean address and hands back
+# a URL that streams the finished file, which is exactly how the "save from"
+# sites stay up without owning a server. Free, no card, no cookies, and - the
+# part that matters here - no dependency on the user's PC being switched on.
+try:  # optional for the same reason as ytfree: an import must not kill the app
+    import cobalt  # type: ignore
+except Exception as _cobalt_exc:  # noqa: BLE001
+    cobalt = None  # type: ignore
+    _log(f"cobalt: import failed: {_cobalt_exc}")
+
+_cobalt_cache: dict = {}
+_cobalt_state: dict = {"note": "", "backend": "", "at": 0.0}
+
+
+def _oembed(url: str) -> tuple:
+    """Title + thumbnail without touching the player (oEmbed is not IP-gated)."""
+    try:
+        req = urllib.request.Request(
+            "https://www.youtube.com/oembed?format=json&url=" + quote(url, safe=""),
+            headers={"User-Agent": _FREESTREAM_UA})
+        with urllib.request.urlopen(req, timeout=8) as resp:
+            data = json.loads(resp.read().decode("utf-8", "replace") or "{}")
+        return str(data.get("title") or ""), str(data.get("thumbnail_url") or "")
+    except Exception:  # noqa: BLE001
+        return "", ""
+
+
+def _cobalt_info(url: str, vid: str = "") -> Optional[dict]:
+    """One rung from a public cobalt instance, in the same shape as the relay."""
+    global _cobalt_state
+    if cobalt is None:
+        return None
+    vid = vid or (_youtube_id(url) or "")
+    key = vid or url
+    hit = _cobalt_cache.get(key)
+    if hit and hit[0] > time.time():
+        return hit[1]
+    errors: list = []
+    got = cobalt.resolve(url, "1440", errors)
+    if not got:
+        _cobalt_state = {"note": "; ".join(errors[-3:]), "backend": "", "at": time.time()}
+        _log(f"cobalt: no instance answered ({'; '.join(errors[-2:])})")
+        return None
+    height = int(got.get("height") or 1440)
+    title, thumb = _oembed(url)
+    info = {
+        "success": True,
+        "_client": "cobalt:" + str(got.get("backend") or ""),
+        "title": title or "Video",
+        "thumbnail": thumb or (f"https://i.ytimg.com/vi/{vid}/hqdefault.jpg" if vid else None),
+        "duration": "",
+        "platform": "YouTube",
+        "url": url,
+        "options": [{
+            # The instance already muxed video + audio into one MP4, so the URL
+            # itself is the format id: /api/download hands the browser straight
+            # to it instead of pulling the bytes through Vercel.
+            "format_id": got["url"],
+            "height": height,
+            "quality": f"MP4 {height}p",
+            "ext": "mp4",
+            "has_audio": True,
+            "filesize": 0,
+        }],
+    }
+    _cobalt_state = {"note": "", "backend": str(got.get("backend") or ""),
+                     "at": time.time()}
+    _log(f"cobalt: {got.get('backend')} served {height}p for {key}")
+    if len(_cobalt_cache) > 60:
+        _cobalt_cache.clear()
+    # cobalt's stream URLs are short-lived; a long cache would hand out dead ones
+    _cobalt_cache[key] = (time.time() + 180, info)
+    return info
 
 
 def _relay_stream_url(media: str, client: Optional[str] = None) -> str:
@@ -2600,6 +2689,14 @@ async def _yt_download(url: str, format_id: str, is_audio: bool, title: str, req
         if chosen is None:
             return JSONResponse({"success": False, "error": "No downloadable format found."},
                                 status_code=502)
+        # A public backend (cobalt) already muxed the file: the rung *is* a URL.
+        # Sending the browser there skips Vercel's size limit and the byte pipe
+        # entirely, and cobalt keeps the connection resumable.
+        ready = str(chosen.get("format_id") or "")
+        if ready.startswith("http"):
+            _log(f"yt: handing the browser straight to {ready.split('?')[0][:90]}")
+            return RedirectResponse(ready, status_code=302,
+                                    headers={"Cache-Control": "no-store"})
 
         for kind, pick in _yt_candidates(info, chosen, audio):
             if time.time() - started > 250:
@@ -3048,12 +3145,14 @@ async def extract_api(request: Request, payload: ExtractReq):
         info = await asyncio.get_event_loop().run_in_executor(None, _yt_info, url)
         if not info:
             unavailable = _relay_reason == "unavailable"
-            resp = JSONResponse(
-                {"success": False,
-                 "error": "This YouTube video is unavailable (removed, private or "
-                          "region-locked)." if unavailable else
-                          "YouTube relay is busy right now - please try again in a moment."},
-                status_code=404 if unavailable else 502)
+            if unavailable:
+                msg = ("This YouTube video is unavailable (removed, private or "
+                       "region-locked).")
+            else:
+                msg = ("YouTube did not answer any free backend just now - the public "
+                       "instances are busy. Please press Download again in a moment.")
+            resp = JSONResponse({"success": False, "error": msg},
+                                status_code=404 if unavailable else 502)
             return resp
         resp = JSONResponse(_yt_payload(url, info))
         return resp
@@ -3318,6 +3417,9 @@ async def health():
         "mirrors": {"module": ytfree is not None,
                     "last_backend": _ytfree_state.get("backend") or None,
                     "last_note": _ytfree_state.get("note") or ""},
+        "cobalt": {"module": cobalt is not None,
+                   "last_backend": _cobalt_state.get("backend") or None,
+                   "last_note": _cobalt_state.get("note") or ""},
         "cookies": {"lines": cookie_lines, "http_only": cookie_http_only},
         "auth": {
             "mode": "oauth",
@@ -3559,6 +3661,52 @@ async def yt_test(url: str = Query(""), pot: int = Query(0),
                                     "mb": round(_yt_total(best, audio_pick) / 1048576, 2)},
                            "rungs": rows}
         payload["ok"] = True
+        payload["elapsed"] = round(time.time() - started, 2)
+        return payload
+    if src == "cobalt":
+        # Which public cobalt instances will take this video right now, and from
+        # which of them does a real byte actually come back? That is the whole
+        # question behind "can YouTube work with no relay and no PC at all".
+        def _cobalt_probe():
+            from concurrent.futures import ThreadPoolExecutor
+            if cobalt is None:
+                return {"ok": False, "error": "cobalt module missing"}
+            try:
+                apis = cobalt.directory()
+            except Exception as exc:  # noqa: BLE001
+                apis = []
+                payload["directory_error"] = f"{type(exc).__name__}: {exc}"
+
+            def one(api):
+                began = time.time()
+                errors: list = []
+                try:
+                    got = cobalt.resolve(url, "1440", errors)
+                    ok = bool(got and got.get("url"))
+                    row = {"api": api, "ok": ok, "seconds": round(time.time() - began, 2)}
+                    if ok:
+                        row["status"] = got.get("status")
+                        row["height"] = got.get("height")
+                        row["served_by"] = got.get("backend")
+                        row["url_head"] = str(got.get("url"))[:80]
+                    else:
+                        row["error"] = "; ".join(errors[-2:])[:160] or "no answer"
+                    return row
+                except Exception as exc:  # noqa: BLE001
+                    return {"api": api, "ok": False,
+                            "error": f"{type(exc).__name__}: {str(exc)[:120]}",
+                            "seconds": round(time.time() - began, 2)}
+
+            pool = ThreadPoolExecutor(max_workers=6)
+            try:
+                rows = list(pool.map(one, apis[:6]))
+            finally:
+                pool.shutdown(wait=False)
+            return {"ok": any(r["ok"] for r in rows), "instances": len(apis), "rows": rows,
+                    "working": [r.get("served_by") for r in rows if r["ok"]]}
+
+        payload["cobalt"] = await asyncio.get_event_loop().run_in_executor(None, _cobalt_probe)
+        payload["ok"] = bool(payload["cobalt"].get("ok"))
         payload["elapsed"] = round(time.time() - started, 2)
         return payload
     if src == "mirrors":
